@@ -1,10 +1,9 @@
-//! Minimal binary entry point for Milestone 1.
-//!
-//! The real CLI (`mementofs daemon` / `mementofs mcp`) arrives in Milestone 4.
+//! Binary entry point.
 
-fn main() {
-    println!(
-        "mementofs {} - Milestone 1 library build; daemon and MCP server are not implemented yet",
-        env!("CARGO_PKG_VERSION")
-    );
+#[tokio::main]
+async fn main() {
+    if let Err(error) = mementofs::cli::run().await {
+        eprintln!("mementofs: {error}");
+        std::process::exit(1);
+    }
 }

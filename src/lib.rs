@@ -1,12 +1,24 @@
 //! MementoFS: a local-only, in-memory semantic graph filesystem for AI agents.
 //!
-//! Milestone 1 provides the domain model, write-time contracts and the
-//! in-memory graph. Persistence, search indexes, the daemon and the MCP server
-//! are planned for later milestones; nothing in this crate is a stability
-//! promise yet.
+//! The crate is organised in layers: [`model`] and [`contract`] define the
+//! domain, [`store`] keeps the graph in memory, [`index`] adds discovery and
+//! search, [`storage`] makes it durable, and [`ipc`]/[`mcp`]/[`daemon`]/[`cli`]
+//! expose it to agent processes.
 
+pub mod cli;
 pub mod contract;
+pub mod daemon;
 pub mod index;
+pub mod ipc;
+pub mod mcp;
 pub mod model;
 pub mod storage;
 pub mod store;
+
+/// Current Unix timestamp in seconds.
+pub fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0)
+}
