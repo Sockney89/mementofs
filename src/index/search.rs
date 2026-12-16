@@ -161,6 +161,10 @@ impl SearchEngine {
         }
 
         let query_tokens = query.query.as_deref().map(tokenize).unwrap_or_default();
+        let has_text_query = query
+            .query
+            .as_deref()
+            .is_some_and(|text| !text.trim().is_empty());
         let semantic_query: Option<Vec<i8>> = match (&self.embedder, query.query.as_deref()) {
             (Some(embedder), Some(text)) if !text.trim().is_empty() => {
                 Some(quantize(&embedder.embed(text)?))
@@ -186,6 +190,13 @@ impl SearchEngine {
             } else {
                 None
             };
+
+            // A text query should not surface nodes that match neither
+            // lexically nor semantically; they would rank on importance alone.
+            if has_text_query && lexical == 0.0 && semantic.unwrap_or(0.0) == 0.0 {
+                continue;
+            }
+
             let importance = node.effective_importance(now);
             let total = match semantic {
                 Some(semantic) => 0.45 * semantic + 0.35 * lexical + 0.20 * importance,
@@ -357,14 +368,16 @@ mod tests {
         store
     }
 
-    fn bm25_engine() -> SearchEngine {
-        SearchEngine::new(None)
+    fn bm25_engine(store: &MemoryStore) -> SearchEngine {
+        let mut engine = SearchEngine::new(None);
+        engine.rebuild(store, Vec::new());
+        engine
     }
 
     #[test]
     fn tag_prefilters() {
         let store = populated_store();
-        let engine = bm25_engine();
+        let engine = bm25_engine(&store);
 
         let query = SearchQuery {
             tags_all: vec!["auth".to_string()],
@@ -398,7 +411,7 @@ mod tests {
     #[test]
     fn path_prefix_is_segment_aware() {
         let store = populated_store();
-        let engine = bm25_engine();
+        let engine = bm25_engine(&store);
         let query = SearchQuery {
             path_prefix: Some("/projects/service-b".to_string()),
             ..SearchQuery::default()
@@ -437,7 +450,7 @@ mod tests {
                 NOW,
             )
             .unwrap();
-        let engine = bm25_engine();
+        let engine = bm25_engine(&store);
 
         let query = SearchQuery::new("memory");
         let hits = engine.search(&store, &query, NOW).unwrap();
@@ -463,8 +476,9 @@ mod tests {
             )
             .unwrap();
         let later = NOW + TtlTier::Ephemeral.base_ttl_secs().unwrap() + 1;
+        let expired_engine = bm25_engine(&only_expired);
         assert!(
-            engine
+            expired_engine
                 .search(&only_expired, &SearchQuery::new("ephemeral"), later)
                 .unwrap()
                 .is_empty()
@@ -502,7 +516,7 @@ mod tests {
                 NOW,
             )
             .unwrap();
-        let engine = bm25_engine();
+        let engine = bm25_engine(&store);
         let mut query = SearchQuery::new("note");
         query.min_importance = Some(0.5);
         let hits = engine.search(&store, &query, NOW).unwrap();
@@ -513,7 +527,7 @@ mod tests {
     #[test]
     fn lexical_only_weights_are_redistributed() {
         let store = populated_store();
-        let engine = bm25_engine();
+        let engine = bm25_engine(&store);
         let hits = engine
             .search(&store, &SearchQuery::new("jwt"), NOW)
             .unwrap();
@@ -547,9 +561,25 @@ mod tests {
     }
 
     #[test]
+    fn text_query_with_no_matches_returns_nothing() {
+        let store = populated_store();
+        let engine = bm25_engine(&store);
+        let hits = engine
+            .search(&store, &SearchQuery::new("zzzz-nonexistent"), NOW)
+            .unwrap();
+        assert!(hits.is_empty());
+        assert!(
+            !engine
+                .search(&store, &SearchQuery::default(), NOW)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn no_query_ranks_by_importance() {
         let store = populated_store();
-        let engine = bm25_engine();
+        let engine = bm25_engine(&store);
         let hits = engine.search(&store, &SearchQuery::default(), NOW).unwrap();
         assert!(
             hits.windows(2)
@@ -560,7 +590,7 @@ mod tests {
     #[test]
     fn limit_is_clamped_and_headers_only() {
         let store = populated_store();
-        let engine = bm25_engine();
+        let engine = bm25_engine(&store);
 
         let query = SearchQuery {
             limit: Some(0),
@@ -629,7 +659,7 @@ mod tests {
             .effective_importance(now);
         assert!(fresh > stale);
 
-        let hits = bm25_engine()
+        let hits = bm25_engine(&store)
             .search(&store, &SearchQuery::new("same"), now)
             .unwrap();
         assert_eq!(hits[0].path, "/projects/demo/fresh");

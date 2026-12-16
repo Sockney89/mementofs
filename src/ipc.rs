@@ -182,6 +182,7 @@ impl IpcListener {
                 use tokio::net::windows::named_pipe::ServerOptions;
 
                 pending.connect().await?;
+                verify_pipe_client(pending)?;
                 let next = ServerOptions::new().create(name)?;
                 let connected = std::mem::replace(pending, next);
                 Ok(IpcStream::new(connected))
@@ -214,6 +215,93 @@ pub async fn connect(endpoint: &Endpoint) -> io::Result<IpcStream> {
             }
         }
     }
+}
+
+/// Windows: verify that the pipe client runs as the same user as the daemon.
+///
+/// The named pipe's default DACL already restricts connections to the owning
+/// user (plus administrators and SYSTEM); this check is defense in depth and
+/// fails closed on any Win32 error.
+#[cfg(windows)]
+fn verify_pipe_client(server: &tokio::net::windows::named_pipe::NamedPipeServer) -> io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Security::{
+        EqualSid, GetTokenInformation, PSID, TOKEN_QUERY, TOKEN_USER, TokenUser,
+    };
+    use windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId;
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    /// Keeps the token information buffer alive while its SID is used.
+    struct TokenUserSid {
+        _buffer: Vec<u8>,
+        sid: PSID,
+    }
+
+    fn process_user_sid(process: HANDLE) -> io::Result<TokenUserSid> {
+        let mut token: HANDLE = std::ptr::null_mut();
+        if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+
+        let result = (|| {
+            let mut len = 0u32;
+            unsafe {
+                GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut len);
+            }
+            if len == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let mut buffer = vec![0u8; len as usize];
+            let ok = unsafe {
+                GetTokenInformation(token, TokenUser, buffer.as_mut_ptr().cast(), len, &mut len)
+            };
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let user = unsafe { &*(buffer.as_ptr() as *const TOKEN_USER) };
+            Ok(TokenUserSid {
+                sid: user.User.Sid,
+                _buffer: buffer,
+            })
+        })();
+
+        unsafe {
+            CloseHandle(token);
+        }
+        result
+    }
+
+    let pipe = server.as_raw_handle() as HANDLE;
+    let mut pid = 0u32;
+    if unsafe { GetNamedPipeClientProcessId(pipe, &mut pid) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if process.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+
+    let result = (|| {
+        let client = process_user_sid(process)?;
+        let current = process_user_sid(unsafe { GetCurrentProcess() })?;
+        if unsafe { EqualSid(client.sid, current.sid) } == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "named pipe client runs as a different user",
+            ));
+        }
+        Ok(())
+    })();
+
+    unsafe {
+        CloseHandle(process);
+    }
+    result
 }
 
 /// Read one NDJSON message. Returns `None` at end of stream.

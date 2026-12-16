@@ -8,12 +8,13 @@
 //! ```
 //!
 //! Writes go to `snapshot.bin.tmp`, are fsynced, and are then atomically
-//! renamed over `snapshot.bin`. Loading is strict: a bad header, checksum or
-//! payload is an error, never a silent reset.
+//! renamed over `snapshot.bin`. Previous snapshots are copied to
+//! `snapshot.bin.1`, `snapshot.bin.2`, ... for manual recovery. Loading is
+//! strict: a bad header, checksum or payload is an error, never a silent reset.
 
 use std::fs::{self, File};
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -34,8 +35,8 @@ pub(crate) struct SnapshotState {
     pub vectors: Vec<(NodeId, Vec<i8>)>,
 }
 
-/// Write `state` to `path` atomically.
-pub(crate) fn save(path: &Path, state: &SnapshotState) -> Result<(), StorageError> {
+/// Write `state` to `path` atomically, keeping up to `backups` previous copies.
+pub(crate) fn save(path: &Path, state: &SnapshotState, backups: usize) -> Result<(), StorageError> {
     let payload = postcard::to_stdvec(state)?;
     let len = u64::try_from(payload.len()).expect("payload length fits u64");
 
@@ -53,8 +54,47 @@ pub(crate) fn save(path: &Path, state: &SnapshotState) -> Result<(), StorageErro
         file.flush()?;
         file.sync_all()?;
     }
+    rotate_backups(path, backups)?;
     fs::rename(&tmp, path)?;
     sync_parent_dir(path)?;
+    Ok(())
+}
+
+/// Path of the `index`-th backup of `path`, e.g. `snapshot.bin.1`.
+pub(crate) fn backup_path(path: &Path, index: usize) -> PathBuf {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "snapshot.bin".to_string());
+    path.with_file_name(format!("{name}.{index}"))
+}
+
+/// Shift backups and copy the current snapshot into slot 1.
+///
+/// The current file stays in place until the atomic rename, so there is no
+/// window where `snapshot.bin` is missing.
+fn rotate_backups(path: &Path, backups: usize) -> Result<(), StorageError> {
+    if backups == 0 || !path.exists() {
+        return Ok(());
+    }
+
+    let _ = fs::remove_file(backup_path(path, backups));
+    for index in (1..backups).rev() {
+        let from = backup_path(path, index);
+        if from.exists() {
+            let to = backup_path(path, index + 1);
+            let _ = fs::remove_file(&to);
+            fs::rename(&from, &to)?;
+        }
+    }
+
+    let first = backup_path(path, 1);
+    let _ = fs::remove_file(&first);
+    fs::copy(path, &first)?;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&first)?
+        .sync_all()?;
     Ok(())
 }
 
@@ -160,7 +200,7 @@ mod tests {
         assert!(load(&path).unwrap().is_none());
 
         let expected = state();
-        save(&path, &expected).unwrap();
+        save(&path, &expected, 0).unwrap();
         let loaded = load(&path).unwrap().unwrap();
         assert_eq!(loaded, expected);
         assert!(!dir.path().join("snapshot.bin.tmp").exists());
@@ -170,7 +210,7 @@ mod tests {
     fn rejects_bad_magic() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("snapshot.bin");
-        save(&path, &state()).unwrap();
+        save(&path, &state(), 0).unwrap();
         let mut bytes = std::fs::read(&path).unwrap();
         bytes[0] = b'X';
         std::fs::write(&path, &bytes).unwrap();
@@ -184,7 +224,7 @@ mod tests {
     fn rejects_bad_checksum() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("snapshot.bin");
-        save(&path, &state()).unwrap();
+        save(&path, &state(), 0).unwrap();
         let mut bytes = std::fs::read(&path).unwrap();
         let last = bytes.len() - 1;
         bytes[last] ^= 0xff;
@@ -199,7 +239,7 @@ mod tests {
     fn rejects_unsupported_version() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("snapshot.bin");
-        save(&path, &state()).unwrap();
+        save(&path, &state(), 0).unwrap();
         let mut bytes = std::fs::read(&path).unwrap();
         bytes[8..10].copy_from_slice(&42u16.to_le_bytes());
         std::fs::write(&path, &bytes).unwrap();
@@ -210,5 +250,43 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn backups_rotate_and_retain_the_configured_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("snapshot.bin");
+        let states: Vec<SnapshotState> = (0..4)
+            .map(|i| {
+                let mut state = state();
+                state.saved_at = i;
+                state
+            })
+            .collect();
+
+        for state in &states {
+            save(&path, state, 2).unwrap();
+        }
+
+        assert_eq!(load(&path).unwrap().unwrap(), states[3]);
+        assert_eq!(load(&backup_path(&path, 1)).unwrap().unwrap(), states[2]);
+        assert_eq!(load(&backup_path(&path, 2)).unwrap().unwrap(), states[1]);
+        assert!(!backup_path(&path, 3).exists());
+    }
+
+    #[test]
+    fn zero_backups_keeps_no_copies() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("snapshot.bin");
+        let mut first = state();
+        first.saved_at = 1;
+        let mut second = state();
+        second.saved_at = 2;
+
+        save(&path, &first, 0).unwrap();
+        save(&path, &second, 0).unwrap();
+
+        assert_eq!(load(&path).unwrap().unwrap(), second);
+        assert!(!backup_path(&path, 1).exists());
     }
 }

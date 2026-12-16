@@ -26,7 +26,15 @@ tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "net", "i
 ureq = { version = "3.6.0", default-features = false, features = ["json"], optional = true }
 
 [dev-dependencies]
+criterion = "0.7.0"
 tempfile = "3.27.0"
 
 [features]
 ollama = ["dep:ureq"]
+
+[[bench]]
+name = "memory"
+harness = false
+
+[target."cfg(windows)".dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Pipes", "Win32_System_Threading", "Win32_Security"] }

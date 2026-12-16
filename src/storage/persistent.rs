@@ -27,6 +27,8 @@ pub struct StorageConfig {
     pub sync_policy: SyncPolicy,
     /// Only purge nodes that expired more than this many seconds ago.
     pub expiry_grace_secs: i64,
+    /// Previous snapshots kept as `snapshot.bin.N` for manual recovery.
+    pub snapshot_backups: usize,
 }
 
 impl StorageConfig {
@@ -38,6 +40,7 @@ impl StorageConfig {
             touch_batch_size: 256,
             sync_policy: SyncPolicy::Always,
             expiry_grace_secs: 86_400,
+            snapshot_backups: 2,
         }
     }
 }
@@ -337,7 +340,11 @@ impl PersistentStore {
             store: self.store.export_state(),
             vectors: self.search.vector_state(),
         };
-        snapshot::save(&self.config.data_dir.join(SNAPSHOT_FILE), &state)?;
+        snapshot::save(
+            &self.config.data_dir.join(SNAPSHOT_FILE),
+            &state,
+            self.config.snapshot_backups,
+        )?;
         self.wal.reset()?;
         self.records_since_snapshot = 0;
         Ok(SnapshotReport {
