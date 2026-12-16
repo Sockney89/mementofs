@@ -5,6 +5,11 @@
 //! mementofs mcp [--standalone]   MCP over stdio (bridge to the daemon, or in-process)
 //! mementofs call <tool> [json]   call one MCP tool without registering a server
 //! mementofs status [--json]      is the daemon running, and with what stats
+//! mementofs export --out FILE    portable (optionally encrypted) JSONL archive
+//! mementofs import --in FILE     import an archive into a data directory
+//! mementofs doctor [--json]      verify snapshot, WAL and backups
+//! mementofs restore-backup N    restore snapshot.bin.N (daemon stopped)
+//! mementofs compact             purge selected memories and checkpoint the WAL
 //! ```
 
 use std::io;
@@ -20,6 +25,7 @@ use tokio::io::{AsyncBufRead, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use crate::daemon::{self, DataDirLock};
 use crate::ipc::{self, Endpoint, IpcStream};
 use crate::storage::{PersistentStore, StorageConfig};
+use crate::{archive, maintenance};
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -62,6 +68,53 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Export memories to a portable JSONL archive (daemon must be stopped).
+    Export {
+        /// Destination file.
+        #[arg(long, value_name = "FILE")]
+        out: PathBuf,
+        /// Encrypt with MEMENTOFS_PASSPHRASE.
+        #[arg(long)]
+        encrypt: bool,
+    },
+    /// Import a JSONL archive into a data directory.
+    Import {
+        /// Source archive.
+        #[arg(long = "in", value_name = "FILE")]
+        input: PathBuf,
+        /// Overwrite a non-empty data directory.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Verify snapshot, WAL and backups without modifying them.
+    Doctor {
+        /// Machine-readable output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Restore `snapshot.bin.<N>` (daemon must be stopped).
+    RestoreBackup {
+        /// Backup index: 1 is the most recent.
+        index: usize,
+        /// Keep the current WAL instead of archiving it.
+        #[arg(long)]
+        keep_wal: bool,
+        /// Confirm the restore (older data may be lost).
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Purge selected memories and checkpoint the WAL into a snapshot.
+    Compact {
+        /// Purge nodes whose TTL has elapsed.
+        #[arg(long)]
+        purge_expired: bool,
+        /// Purge superseded nodes last updated more than DAYS ago.
+        #[arg(long, value_name = "DAYS")]
+        purge_superseded_older_than: Option<i64>,
+        /// Show what would be purged without changing anything.
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 /// Parse the CLI and run the requested command.
@@ -94,6 +147,24 @@ pub async fn run() -> Result<(), BoxError> {
             let status = daemon::status(&data_dir).await;
             print_status(&status, json);
         }
+        Command::Export { out, encrypt } => run_export(&data_dir, &out, encrypt)?,
+        Command::Import { input, force } => run_import(&data_dir, &input, force)?,
+        Command::Doctor { json } => run_doctor(&data_dir, json).await?,
+        Command::RestoreBackup {
+            index,
+            keep_wal,
+            yes,
+        } => run_restore_backup(&data_dir, index, keep_wal, yes)?,
+        Command::Compact {
+            purge_expired,
+            purge_superseded_older_than,
+            dry_run,
+        } => run_compact(
+            &data_dir,
+            purge_expired,
+            purge_superseded_older_than,
+            dry_run,
+        )?,
     }
     Ok(())
 }
@@ -300,6 +371,165 @@ async fn run_call(data_dir: &Path, tool: &str, arguments: &str) -> Result<(), Bo
     if result["isError"].as_bool() == Some(true) {
         return Err(io::Error::other("tool call reported an error").into());
     }
+    Ok(())
+}
+
+fn passphrase_from_env() -> Result<String, BoxError> {
+    match std::env::var("MEMENTOFS_PASSPHRASE") {
+        Ok(value) if !value.is_empty() => Ok(value),
+        _ => Err(
+            io::Error::other("set MEMENTOFS_PASSPHRASE to encrypt or decrypt an archive").into(),
+        ),
+    }
+}
+
+fn run_export(data_dir: &Path, out: &Path, encrypt: bool) -> Result<(), BoxError> {
+    daemon::ensure_data_dir(data_dir)?;
+    let _lock = DataDirLock::acquire(data_dir)?;
+    let (store, _) = PersistentStore::open(StorageConfig::new(data_dir))?;
+
+    let state = store.store().export_state();
+    let vectors = store.vector_state();
+    let mut jsonl = Vec::new();
+    archive::export_jsonl(&state, &vectors, crate::unix_now(), &mut jsonl)?;
+    let bytes = if encrypt {
+        let passphrase = passphrase_from_env()?;
+        archive::encrypt_archive(&jsonl, &passphrase)?
+    } else {
+        jsonl
+    };
+
+    let mut tmp_name = out.as_os_str().to_os_string();
+    tmp_name.push(".tmp");
+    let tmp = PathBuf::from(tmp_name);
+    std::fs::write(&tmp, &bytes)?;
+    std::fs::rename(&tmp, out)?;
+
+    println!(
+        "{}",
+        json!({
+            "out": out.display().to_string(),
+            "nodes": state.nodes.len(),
+            "edges": state.edges.len(),
+            "pending": state.pending.len(),
+            "vectors": vectors.len(),
+            "encrypted": encrypt,
+            "bytes": bytes.len(),
+        })
+    );
+    Ok(())
+}
+
+fn run_import(data_dir: &Path, input: &Path, force: bool) -> Result<(), BoxError> {
+    let bytes = std::fs::read(input)?;
+    let plaintext = if archive::is_encrypted(&bytes) {
+        let passphrase = passphrase_from_env()?;
+        archive::decrypt_archive(&bytes, &passphrase)?
+    } else {
+        bytes
+    };
+    let imported = archive::import_jsonl(plaintext.as_slice())?;
+
+    daemon::ensure_data_dir(data_dir)?;
+    let _lock = DataDirLock::acquire(data_dir)?;
+    let (mut store, _) = PersistentStore::open(StorageConfig::new(data_dir))?;
+    if !force && !store.store().is_empty() {
+        return Err(
+            io::Error::other("data directory is not empty; pass --force to overwrite").into(),
+        );
+    }
+
+    let nodes = imported.store.nodes.len();
+    let edges = imported.store.edges.len();
+    let vectors = imported.vectors.len();
+    store.replace_state(imported.store, imported.vectors, crate::unix_now())?;
+    println!(
+        "{}",
+        json!({
+            "imported": input.display().to_string(),
+            "nodes": nodes,
+            "edges": edges,
+            "vectors": vectors,
+        })
+    );
+    Ok(())
+}
+
+async fn run_doctor(data_dir: &Path, as_json: bool) -> Result<(), BoxError> {
+    let status = daemon::status(data_dir).await;
+    if status["running"].as_bool() == Some(true) {
+        return Err(io::Error::other("stop the mementofs daemon before running doctor").into());
+    }
+
+    let report = maintenance::doctor(data_dir)?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+
+    println!("data dir: {}", report.data_dir);
+    if !report.snapshot.present {
+        println!("snapshot: none");
+    } else if report.snapshot.valid {
+        println!(
+            "snapshot: ok ({} nodes, saved at {})",
+            report.snapshot.nodes.unwrap_or(0),
+            report.snapshot.saved_at.unwrap_or(0)
+        );
+    } else {
+        println!(
+            "snapshot: CORRUPT ({})",
+            report.snapshot.error.as_deref().unwrap_or("unknown")
+        );
+    }
+    match &report.wal.error {
+        Some(error) => println!("wal: ERROR ({error})"),
+        None => println!(
+            "wal: {} bytes, {} records, {} bytes would be truncated on recovery",
+            report.wal.bytes, report.wal.records, report.wal.truncated_bytes
+        ),
+    }
+    println!("backups: {}", report.backups.len());
+    for backup in &report.backups {
+        println!(
+            "  snapshot.bin.{}: {}",
+            backup.index,
+            if backup.valid { "ok" } else { "CORRUPT" }
+        );
+    }
+    Ok(())
+}
+
+fn run_restore_backup(
+    data_dir: &Path,
+    index: usize,
+    keep_wal: bool,
+    yes: bool,
+) -> Result<(), BoxError> {
+    if !yes {
+        return Err(io::Error::other("pass --yes to confirm restoring a snapshot backup").into());
+    }
+    daemon::ensure_data_dir(data_dir)?;
+    let _lock = DataDirLock::acquire(data_dir)?;
+    let report = maintenance::restore_backup(data_dir, index, keep_wal, crate::unix_now())?;
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(())
+}
+
+fn run_compact(
+    data_dir: &Path,
+    purge_expired: bool,
+    superseded_days: Option<i64>,
+    dry_run: bool,
+) -> Result<(), BoxError> {
+    let report = maintenance::compact(
+        data_dir,
+        purge_expired,
+        superseded_days,
+        dry_run,
+        crate::unix_now(),
+    )?;
+    println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
 }
 
