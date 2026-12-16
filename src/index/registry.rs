@@ -8,17 +8,19 @@
 
 use std::collections::HashMap;
 
+use serde::Serialize;
+
 use crate::store::MemoryStore;
 
 /// A tag and how many active nodes carry it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TagCount {
     pub tag: String,
     pub count: u32,
 }
 
 /// Aggregate for one immediate child directory of the requested prefix.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DirectorySummary {
     pub path: String,
     pub node_count: u32,
@@ -27,7 +29,7 @@ pub struct DirectorySummary {
 }
 
 /// Layer 1 response payload.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Overview {
     pub directories: Vec<DirectorySummary>,
     pub tags: Vec<TagCount>,

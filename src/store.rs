@@ -93,7 +93,7 @@ pub enum WriteError {
 }
 
 /// Result of a successful write.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct WriteReceipt {
     pub node_id: NodeId,
     pub path: String,

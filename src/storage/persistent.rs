@@ -167,6 +167,11 @@ impl PersistentStore {
         self.search.vector_state()
     }
 
+    /// Current WAL size in bytes (diagnostics).
+    pub fn wal_bytes(&self) -> u64 {
+        self.wal.bytes()
+    }
+
     /// Hybrid search over the durable store.
     pub fn search(&self, query: &SearchQuery, now: i64) -> Result<Vec<SearchHit>, SearchError> {
         self.search.search(&self.store, query, now)

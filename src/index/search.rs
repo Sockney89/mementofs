@@ -16,7 +16,8 @@ use crate::model::{MemoryNode, NodeId, TtlTier};
 use crate::store::MemoryStore;
 
 /// Tool-level search request (`memento_search` inputs).
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct SearchQuery {
     pub query: Option<String>,
     pub tags_all: Vec<String>,
