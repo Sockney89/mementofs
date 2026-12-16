@@ -204,6 +204,7 @@ pub async fn status(data_dir: &Path) -> Value {
         "data_dir": data_dir.display().to_string(),
         "endpoint": endpoint.describe(),
         "discovery": discovery,
+        "discovery_stale": discovery.is_some() && stats.is_none(),
         "stats": stats,
     })
 }
@@ -288,6 +289,7 @@ where
                                 "version": env!("CARGO_PKG_VERSION"),
                                 "nodes": store.store().len(),
                                 "wal_bytes": store.wal_bytes(),
+                                "poisoned": store.is_poisoned(),
                             }
                         })
                     };
@@ -301,6 +303,14 @@ where
         if let Some(reply) = mcp::handle_message(&mut session, &shared, message, crate::unix_now())
         {
             ipc::write_message(&mut writer, &reply.to_string()).await?;
+            if shared.lock().is_poisoned() {
+                if let Some(shutdown) = &shutdown {
+                    shutdown.notify_one();
+                }
+                return Err(io::Error::other(
+                    "memory store is poisoned after a storage failure",
+                ));
+            }
         }
     }
 
@@ -352,5 +362,26 @@ mod tests {
         assert_eq!(read_discovery(dir.path()), Some(discovery.clone()));
         remove_discovery(dir.path());
         assert!(read_discovery(dir.path()).is_none());
+    }
+
+    #[tokio::test]
+    async fn stale_discovery_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        write_discovery(
+            dir.path(),
+            &Discovery {
+                app: "mementofs".to_string(),
+                version: "0.1.0".to_string(),
+                protocol: 1,
+                pid: 999_999,
+                endpoint: "pipe:\\\\.\\pipe\\mementofs-does-not-exist".to_string(),
+                started_at: 1,
+            },
+        )
+        .unwrap();
+
+        let status = status(dir.path()).await;
+        assert_eq!(status["running"], false);
+        assert_eq!(status["discovery_stale"], true);
     }
 }
