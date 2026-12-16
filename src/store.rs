@@ -1,0 +1,1119 @@
+//! The in-memory graph: nodes, virtual paths, typed edges, forward links and
+//! the hydrated "Information Scent" renderer.
+//!
+//! Milestone 1 is deliberately single-threaded and synchronous; the daemon's
+//! concurrency and persistence layers arrive in later milestones.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use roaring::RoaringBitmap;
+use smallvec::SmallVec;
+
+use crate::contract::{ContractError, WriteInput, validate};
+use crate::model::{EdgeRelation, MemoryNode, NodeId, SECS_PER_DAY};
+
+/// Where an edge came from, so a body rewrite only removes wikilink edges.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EdgeOrigin {
+    Explicit,
+    Wikilink,
+}
+
+#[derive(Debug, Clone)]
+struct TrackedEdge {
+    target: NodeId,
+    relation: EdgeRelation,
+    origin: EdgeOrigin,
+}
+
+#[derive(Debug, Clone)]
+struct Backlink {
+    source: NodeId,
+    relation: EdgeRelation,
+}
+
+#[derive(Debug, Clone)]
+struct PendingLink {
+    source: NodeId,
+    relation: EdgeRelation,
+    origin: EdgeOrigin,
+}
+
+/// Errors raised by graph operations (as opposed to contract violations).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum StoreError {
+    #[error("no memory node exists at path `{0}`")]
+    NotFound(String),
+    #[error("link target `{0}` does not exist")]
+    LinkTargetNotFound(String),
+    #[error("cannot link `{0}` to itself")]
+    SelfLink(String),
+    #[error("superseded target `{0}` does not exist")]
+    SupersededTargetNotFound(String),
+    #[error("a node cannot supersede itself: `{0}`")]
+    SupersedeSelf(String),
+}
+
+/// A failed write: either contract violations or a graph error.
+#[derive(Debug, thiserror::Error)]
+pub enum WriteError {
+    #[error("write contract validation failed with {} error(s)", .0.len())]
+    Contract(Vec<ContractError>),
+    #[error(transparent)]
+    Store(#[from] StoreError),
+}
+
+/// Result of a successful write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WriteReceipt {
+    pub node_id: NodeId,
+    pub path: String,
+    pub expires_at: Option<i64>,
+    pub resolved_links: Vec<(String, EdgeRelation)>,
+    pub unresolved_links: Vec<String>,
+    pub ignored_wikilinks: Vec<String>,
+    pub superseded: Option<String>,
+}
+
+/// Per-path outcome of a batched read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReadOutcome {
+    Found {
+        path: String,
+        node_id: NodeId,
+        rendered: String,
+    },
+    NotFound {
+        path: String,
+    },
+    Expired {
+        path: String,
+    },
+}
+
+/// The authoritative in-memory graph.
+#[derive(Debug, Default)]
+pub struct MemoryStore {
+    nodes: HashMap<NodeId, MemoryNode>,
+    /// Ordered by path so prefix queries are a `BTreeMap::range`.
+    paths: BTreeMap<String, NodeId>,
+    tags: HashMap<String, RoaringBitmap>,
+    outbound: HashMap<NodeId, Vec<TrackedEdge>>,
+    inbound: HashMap<NodeId, SmallVec<[Backlink; 4]>>,
+    /// Forward links waiting for their target path to be created.
+    unresolved: HashMap<String, SmallVec<[PendingLink; 4]>>,
+    next_id: NodeId,
+}
+
+impl MemoryStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    // ------------------------------------------------------------------
+    // Mutations
+    // ------------------------------------------------------------------
+
+    /// Validate and upsert a node, resolving links and superseding as needed.
+    pub fn write(&mut self, input: WriteInput, now: i64) -> Result<WriteReceipt, WriteError> {
+        let validated = validate(&input).map_err(WriteError::Contract)?;
+
+        if let Some(old_path) = &validated.supersedes_path {
+            if old_path == &validated.path {
+                return Err(StoreError::SupersedeSelf(old_path.clone()).into());
+            }
+            if !self.paths.contains_key(old_path) {
+                return Err(StoreError::SupersededTargetNotFound(old_path.clone()).into());
+            }
+        }
+
+        let expires_at = validated
+            .ttl_tier
+            .base_ttl_secs()
+            .map(|ttl| now.saturating_add(ttl));
+
+        let node_id = match self.paths.get(&validated.path).copied() {
+            Some(id) => {
+                let old_tags = self
+                    .nodes
+                    .get(&id)
+                    .map(|node| node.tags.clone())
+                    .unwrap_or_default();
+                for tag in &old_tags {
+                    if let Some(bitmap) = self.tags.get_mut(tag) {
+                        bitmap.remove(id);
+                    }
+                }
+                self.tags.retain(|_, bitmap| !bitmap.is_empty());
+
+                // A rewrite replaces this node's wikilink edges and pending
+                // links; explicit edges and explicit pending links are
+                // re-declared from the new payload below.
+                self.remove_outbound_by_origin(id, EdgeOrigin::Wikilink);
+                self.remove_pending_for_source(id);
+
+                let node = self
+                    .nodes
+                    .get_mut(&id)
+                    .expect("path map and node map must stay in sync");
+                node.title = validated.title.clone();
+                node.summary = validated.summary.clone();
+                node.body = validated.body.clone();
+                node.tags = validated.tags.clone();
+                node.ttl_tier = validated.ttl_tier;
+                node.base_importance = validated.importance;
+                node.updated_at = now;
+                node.expires_at = expires_at;
+                id
+            }
+            None => {
+                let id = self.next_id;
+                self.next_id = self
+                    .next_id
+                    .checked_add(1)
+                    .expect("node id space exhausted");
+                let node = MemoryNode {
+                    id,
+                    path: validated.path.clone(),
+                    title: validated.title.clone(),
+                    summary: validated.summary.clone(),
+                    body: validated.body.clone(),
+                    tags: validated.tags.clone(),
+                    ttl_tier: validated.ttl_tier,
+                    base_importance: validated.importance,
+                    created_at: now,
+                    updated_at: now,
+                    last_accessed_at: now,
+                    access_count: 0,
+                    expires_at,
+                    superseded_by: None,
+                };
+                self.nodes.insert(id, node);
+                self.paths.insert(validated.path.clone(), id);
+                id
+            }
+        };
+
+        for tag in &validated.tags {
+            self.tags.entry(tag.clone()).or_default().insert(node_id);
+        }
+
+        // Connect any forward links that were waiting for this path.
+        if let Some(pending) = self.unresolved.remove(&validated.path) {
+            for link in pending {
+                if link.source != node_id && self.nodes.contains_key(&link.source) {
+                    self.add_edge(link.source, node_id, link.relation, link.origin);
+                }
+            }
+        }
+
+        let mut resolved_links = Vec::new();
+        let mut unresolved_links = Vec::new();
+
+        for (target_path, relation) in &validated.links {
+            match self.paths.get(target_path).copied() {
+                Some(target) if target == node_id => {}
+                Some(target) => {
+                    self.add_edge(node_id, target, *relation, EdgeOrigin::Explicit);
+                    resolved_links.push((target_path.clone(), *relation));
+                }
+                None => {
+                    self.unresolved
+                        .entry(target_path.clone())
+                        .or_default()
+                        .push(PendingLink {
+                            source: node_id,
+                            relation: *relation,
+                            origin: EdgeOrigin::Explicit,
+                        });
+                    if !unresolved_links.contains(target_path) {
+                        unresolved_links.push(target_path.clone());
+                    }
+                }
+            }
+        }
+
+        for target_path in &validated.wikilinks {
+            match self.paths.get(target_path).copied() {
+                Some(target) if target == node_id => {}
+                Some(target) => {
+                    self.add_edge(
+                        node_id,
+                        target,
+                        EdgeRelation::RelatesTo,
+                        EdgeOrigin::Wikilink,
+                    );
+                    resolved_links.push((target_path.clone(), EdgeRelation::RelatesTo));
+                }
+                None => {
+                    self.unresolved
+                        .entry(target_path.clone())
+                        .or_default()
+                        .push(PendingLink {
+                            source: node_id,
+                            relation: EdgeRelation::RelatesTo,
+                            origin: EdgeOrigin::Wikilink,
+                        });
+                    if !unresolved_links.contains(target_path) {
+                        unresolved_links.push(target_path.clone());
+                    }
+                }
+            }
+        }
+
+        // Rewriting a path revives it if it had been superseded.
+        self.revive(node_id);
+
+        let mut superseded = None;
+        if let Some(old_path) = &validated.supersedes_path {
+            let old_id = self.paths[old_path];
+            self.add_edge(
+                node_id,
+                old_id,
+                EdgeRelation::Supersedes,
+                EdgeOrigin::Explicit,
+            );
+            if let Some(old) = self.nodes.get_mut(&old_id) {
+                old.superseded_by = Some(node_id);
+            }
+            superseded = Some(old_path.clone());
+        }
+
+        Ok(WriteReceipt {
+            node_id,
+            path: validated.path,
+            expires_at,
+            resolved_links,
+            unresolved_links,
+            ignored_wikilinks: validated.ignored_wikilinks,
+            superseded,
+        })
+    }
+
+    /// Add or remove a typed edge between two existing paths.
+    ///
+    /// Returns whether the edge state changed.
+    pub fn link(
+        &mut self,
+        source_path: &str,
+        target_path: &str,
+        relation: EdgeRelation,
+        remove: bool,
+    ) -> Result<bool, StoreError> {
+        let source = self
+            .paths
+            .get(source_path)
+            .copied()
+            .ok_or_else(|| StoreError::NotFound(source_path.to_string()))?;
+        let target = self
+            .paths
+            .get(target_path)
+            .copied()
+            .ok_or_else(|| StoreError::LinkTargetNotFound(target_path.to_string()))?;
+        if source == target {
+            return Err(StoreError::SelfLink(source_path.to_string()));
+        }
+
+        let exists = self.outbound.get(&source).is_some_and(|edges| {
+            edges
+                .iter()
+                .any(|edge| edge.target == target && edge.relation == relation)
+        });
+
+        if remove {
+            if exists {
+                self.remove_edge(source, target, relation);
+            }
+            Ok(exists)
+        } else {
+            self.add_edge(source, target, relation, EdgeOrigin::Explicit);
+            Ok(!exists)
+        }
+    }
+
+    /// Delete a node and every edge, tag entry and pending link that refers to it.
+    pub fn forget(&mut self, path: &str) -> Result<(), StoreError> {
+        let id = self
+            .paths
+            .remove(path)
+            .ok_or_else(|| StoreError::NotFound(path.to_string()))?;
+
+        for edge in self.outbound.remove(&id).unwrap_or_default() {
+            if let Some(backlinks) = self.inbound.get_mut(&edge.target) {
+                backlinks.retain(|backlink| backlink.source != id);
+            }
+        }
+        for backlink in self.inbound.remove(&id).unwrap_or_default() {
+            if let Some(edges) = self.outbound.get_mut(&backlink.source) {
+                edges.retain(|edge| edge.target != id);
+            }
+        }
+        self.outbound.retain(|_, edges| !edges.is_empty());
+        self.inbound.retain(|_, backlinks| !backlinks.is_empty());
+
+        if let Some(node) = self.nodes.remove(&id) {
+            for tag in &node.tags {
+                if let Some(bitmap) = self.tags.get_mut(tag) {
+                    bitmap.remove(id);
+                }
+            }
+            self.tags.retain(|_, bitmap| !bitmap.is_empty());
+        }
+
+        self.remove_pending_for_source(id);
+        Ok(())
+    }
+
+    /// Read 1..N paths in one call, touching each found node.
+    ///
+    /// The 1..=5 bound from the MCP specification is enforced at the tool
+    /// boundary; the store accepts any number and skips duplicate paths.
+    pub fn read(&mut self, paths: &[String], now: i64) -> Vec<ReadOutcome> {
+        let mut seen = HashSet::new();
+        let mut outcomes = Vec::new();
+
+        for path in paths {
+            if !seen.insert(path.clone()) {
+                continue;
+            }
+            let Some(id) = self.paths.get(path).copied() else {
+                outcomes.push(ReadOutcome::NotFound { path: path.clone() });
+                continue;
+            };
+            if self.nodes.get(&id).is_some_and(|node| node.is_expired(now)) {
+                outcomes.push(ReadOutcome::Expired { path: path.clone() });
+                continue;
+            }
+            self.touch(id, now);
+            let rendered = self.render(id, now);
+            outcomes.push(ReadOutcome::Found {
+                path: path.clone(),
+                node_id: id,
+                rendered,
+            });
+        }
+
+        outcomes
+    }
+
+    // ------------------------------------------------------------------
+    // Read-only accessors
+    // ------------------------------------------------------------------
+
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    pub fn node(&self, path: &str) -> Option<&MemoryNode> {
+        self.paths.get(path).and_then(|id| self.nodes.get(id))
+    }
+
+    pub fn node_by_id(&self, id: NodeId) -> Option<&MemoryNode> {
+        self.nodes.get(&id)
+    }
+
+    pub fn paths(&self) -> impl Iterator<Item = (&str, NodeId)> {
+        self.paths.iter().map(|(path, id)| (path.as_str(), *id))
+    }
+
+    pub fn tag_bitmap(&self, tag: &str) -> Option<&RoaringBitmap> {
+        self.tags.get(tag)
+    }
+
+    /// Iterate nodes whose virtual path falls under `prefix`.
+    ///
+    /// `"/"` (or an empty prefix) yields every node.
+    pub fn nodes_in_prefix<'a>(
+        &'a self,
+        prefix: &str,
+    ) -> impl Iterator<Item = &'a MemoryNode> + 'a {
+        let mut prefix = prefix.trim_end_matches('/').to_string();
+        if prefix.is_empty() {
+            prefix.push('/');
+        }
+        let range_prefix = prefix.clone();
+        self.paths
+            .range(range_prefix.clone()..)
+            .take_while(move |(path, _)| path.starts_with(&range_prefix))
+            .filter_map(move |(path, id)| {
+                let within =
+                    prefix == "/" || path == &prefix || path[prefix.len()..].starts_with('/');
+                within.then(|| self.nodes.get(id)).flatten()
+            })
+    }
+
+    // ------------------------------------------------------------------
+    // Internals
+    // ------------------------------------------------------------------
+
+    fn touch(&mut self, id: NodeId, now: i64) {
+        let Some(node) = self.nodes.get_mut(&id) else {
+            return;
+        };
+        node.access_count = node.access_count.saturating_add(1);
+        node.last_accessed_at = now;
+        if let (Some(expires), Some(base)) = (node.expires_at, node.ttl_tier.base_ttl_secs()) {
+            // Sliding TTL: extend by 25% of the base lifetime, never beyond
+            // one full base lifetime from now.
+            node.expires_at = Some((expires + base / 4).min(now.saturating_add(base)));
+        }
+    }
+
+    fn add_edge(
+        &mut self,
+        source: NodeId,
+        target: NodeId,
+        relation: EdgeRelation,
+        origin: EdgeOrigin,
+    ) {
+        if let Some(edge) = self.outbound.get_mut(&source).and_then(|edges| {
+            edges
+                .iter_mut()
+                .find(|edge| edge.target == target && edge.relation == relation)
+        }) {
+            // An explicit declaration wins over an auto-extracted wikilink.
+            if origin == EdgeOrigin::Explicit {
+                edge.origin = EdgeOrigin::Explicit;
+            }
+            return;
+        }
+        self.outbound.entry(source).or_default().push(TrackedEdge {
+            target,
+            relation,
+            origin,
+        });
+        self.inbound
+            .entry(target)
+            .or_default()
+            .push(Backlink { source, relation });
+    }
+
+    fn remove_edge(&mut self, source: NodeId, target: NodeId, relation: EdgeRelation) {
+        let empty = if let Some(edges) = self.outbound.get_mut(&source) {
+            edges.retain(|edge| !(edge.target == target && edge.relation == relation));
+            edges.is_empty()
+        } else {
+            false
+        };
+        if empty {
+            self.outbound.remove(&source);
+        }
+
+        let empty = if let Some(backlinks) = self.inbound.get_mut(&target) {
+            backlinks
+                .retain(|backlink| !(backlink.source == source && backlink.relation == relation));
+            backlinks.is_empty()
+        } else {
+            false
+        };
+        if empty {
+            self.inbound.remove(&target);
+        }
+    }
+
+    fn remove_outbound_by_origin(&mut self, source: NodeId, origin: EdgeOrigin) {
+        let removed: Vec<(NodeId, EdgeRelation)> = self
+            .outbound
+            .get(&source)
+            .map(|edges| {
+                edges
+                    .iter()
+                    .filter(|edge| edge.origin == origin)
+                    .map(|edge| (edge.target, edge.relation))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (target, relation) in removed {
+            self.remove_edge(source, target, relation);
+        }
+    }
+
+    fn remove_pending_for_source(&mut self, source: NodeId) {
+        self.unresolved.retain(|_, pending| {
+            pending.retain(|link| link.source != source);
+            !pending.is_empty()
+        });
+    }
+
+    fn revive(&mut self, id: NodeId) {
+        if let Some(node) = self.nodes.get_mut(&id) {
+            node.superseded_by = None;
+        }
+        let sources: Vec<NodeId> = self
+            .inbound
+            .get(&id)
+            .map(|backlinks| {
+                backlinks
+                    .iter()
+                    .filter(|backlink| backlink.relation == EdgeRelation::Supersedes)
+                    .map(|backlink| backlink.source)
+                    .collect()
+            })
+            .unwrap_or_default();
+        for source in sources {
+            self.remove_edge(source, id, EdgeRelation::Supersedes);
+        }
+    }
+
+    fn render(&self, id: NodeId, now: i64) -> String {
+        let node = &self.nodes[&id];
+        let mut out = String::new();
+
+        if let Some(newer) = node.superseded_by.and_then(|newer| self.nodes.get(&newer)) {
+            out.push_str(&format!(
+                "> **SUPERSEDED** by `{}` (imp: {:.2}): {}\n>\n",
+                newer.path,
+                newer.effective_importance(now),
+                escape_summary(&newer.summary)
+            ));
+        }
+
+        out.push_str(&format!(
+            "# [ {} | imp: {:.2} | ttl: {} | updated: {} ]\n",
+            node.ttl_tier.as_str(),
+            node.effective_importance(now),
+            format_ttl(node.expires_at, now),
+            format_age(now - node.updated_at)
+        ));
+        out.push_str(&format!("Path: {}\n", node.path));
+        out.push_str(&format!("Title: {}\n", node.title));
+        out.push_str(&format!("Tags: {}\n", node.tags.join(", ")));
+        out.push_str(&format!("Summary: {}\n", node.summary));
+        out.push_str("\n---\n");
+        out.push_str(&node.body);
+        out.push('\n');
+
+        let mut outbound: Vec<(&TrackedEdge, &MemoryNode)> = self
+            .outbound
+            .get(&id)
+            .map(|edges| {
+                edges
+                    .iter()
+                    .filter_map(|edge| self.nodes.get(&edge.target).map(|node| (edge, node)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        outbound.sort_by(|a, b| {
+            b.1.effective_importance(now)
+                .total_cmp(&a.1.effective_importance(now))
+                .then_with(|| a.1.path.cmp(&b.1.path))
+        });
+
+        let mut inbound: Vec<(&Backlink, &MemoryNode)> = self
+            .inbound
+            .get(&id)
+            .map(|backlinks| {
+                backlinks
+                    .iter()
+                    .filter_map(|backlink| {
+                        self.nodes
+                            .get(&backlink.source)
+                            .map(|node| (backlink, node))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        inbound.sort_by(|a, b| {
+            b.1.effective_importance(now)
+                .total_cmp(&a.1.effective_importance(now))
+                .then_with(|| a.1.path.cmp(&b.1.path))
+        });
+
+        if outbound.is_empty() && inbound.is_empty() {
+            return out;
+        }
+
+        out.push_str("\n---\n### Linked Memories (Information Scent)\n");
+        for (edge, target) in outbound {
+            out.push_str(&format!(
+                "- OUT [{}] -> `{}` | imp: {:.2} | ttl: {} | status: {} | summary: \"{}\"\n",
+                edge.relation.as_str(),
+                target.path,
+                target.effective_importance(now),
+                format_ttl(target.expires_at, now),
+                node_status(target, now),
+                escape_summary(&target.summary)
+            ));
+        }
+        for (backlink, source) in inbound {
+            out.push_str(&format!(
+                "- IN  [{}] <- `{}` | imp: {:.2} | ttl: {} | status: {} | summary: \"{}\"\n",
+                backlink.relation.as_str(),
+                source.path,
+                source.effective_importance(now),
+                format_ttl(source.expires_at, now),
+                node_status(source, now),
+                escape_summary(&source.summary)
+            ));
+        }
+
+        out
+    }
+}
+
+fn node_status(node: &MemoryNode, now: i64) -> &'static str {
+    if node.is_superseded() {
+        "superseded"
+    } else if node.is_expired(now) {
+        "expired"
+    } else {
+        "active"
+    }
+}
+
+fn escape_summary(summary: &str) -> String {
+    summary.replace('"', "'").replace(['\n', '\r'], " ")
+}
+
+fn format_ttl(expires_at: Option<i64>, now: i64) -> String {
+    match expires_at {
+        None => "permanent".to_string(),
+        Some(expires) => {
+            let remaining = expires - now;
+            if remaining <= 0 {
+                "expired".to_string()
+            } else if remaining >= SECS_PER_DAY {
+                format!("{}d_left", remaining / SECS_PER_DAY)
+            } else if remaining >= 3_600 {
+                format!("{}h_left", remaining / 3_600)
+            } else {
+                format!("{}m_left", (remaining / 60).max(1))
+            }
+        }
+    }
+}
+
+fn format_age(seconds: i64) -> String {
+    let seconds = seconds.max(0);
+    if seconds < 60 {
+        format!("{seconds}s_ago")
+    } else if seconds < 3_600 {
+        format!("{}m_ago", seconds / 60)
+    } else if seconds < SECS_PER_DAY {
+        format!("{}h_ago", seconds / 3_600)
+    } else {
+        format!("{}d_ago", seconds / SECS_PER_DAY)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::TtlTier;
+
+    const NOW: i64 = 1_000_000;
+
+    fn input(path: &str) -> WriteInput {
+        WriteInput::new(
+            path,
+            "Demo title",
+            "A sufficiently long one-line summary.",
+            "Body text.",
+            vec!["demo".to_string(), "test".to_string()],
+            TtlTier::Architectural,
+        )
+    }
+
+    fn write(store: &mut MemoryStore, path: &str) -> WriteReceipt {
+        store.write(input(path), NOW).expect("write should succeed")
+    }
+
+    #[test]
+    fn write_creates_node_and_indexes_tags() {
+        let mut store = MemoryStore::new();
+        let receipt = write(&mut store, "/projects/demo/a");
+        assert_eq!(receipt.node_id, 0);
+        assert_eq!(
+            receipt.expires_at,
+            Some(NOW + TtlTier::Architectural.base_ttl_secs().unwrap())
+        );
+        assert_eq!(store.len(), 1);
+        assert!(store.node("/projects/demo/a").is_some());
+        assert_eq!(store.tag_bitmap("demo").unwrap().len(), 1);
+        assert_eq!(store.tag_bitmap("test").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn upsert_preserves_identity_and_created_at() {
+        let mut store = MemoryStore::new();
+        let first = write(&mut store, "/projects/demo/a");
+        let second = store
+            .write(input("/projects/demo/a").with_importance(0.9), NOW + 100)
+            .unwrap();
+        assert_eq!(first.node_id, second.node_id);
+        let node = store.node("/projects/demo/a").unwrap();
+        assert_eq!(node.created_at, NOW);
+        assert_eq!(node.updated_at, NOW + 100);
+        assert_eq!(node.base_importance, 0.9);
+    }
+
+    #[test]
+    fn rewrite_updates_tag_bitmaps() {
+        let mut store = MemoryStore::new();
+        write(&mut store, "/projects/demo/a");
+        let mut next = input("/projects/demo/a");
+        next.tags = vec!["other".to_string(), "tags".to_string()];
+        store.write(next, NOW + 1).unwrap();
+        assert!(store.tag_bitmap("demo").is_none());
+        assert!(store.tag_bitmap("test").is_none());
+        assert_eq!(store.tag_bitmap("other").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn forward_wikilink_resolves_when_target_arrives() {
+        let mut store = MemoryStore::new();
+        let mut source = input("/projects/demo/source");
+        source.body = "See [[/projects/demo/target]].".to_string();
+        let receipt = store.write(source, NOW).unwrap();
+        assert_eq!(
+            receipt.unresolved_links,
+            vec!["/projects/demo/target".to_string()]
+        );
+
+        write(&mut store, "/projects/demo/target");
+        let target_id = store.node("/projects/demo/target").unwrap().id;
+        let source_id = store.node("/projects/demo/source").unwrap().id;
+        assert!(
+            store
+                .inbound
+                .get(&target_id)
+                .unwrap()
+                .iter()
+                .any(|b| b.source == source_id),
+            "forward link should connect once the target exists"
+        );
+    }
+
+    #[test]
+    fn duplicate_wikilinks_produce_one_edge() {
+        let mut store = MemoryStore::new();
+        write(&mut store, "/projects/demo/target");
+        let mut source = input("/projects/demo/source");
+        source.body = "[[/projects/demo/target]] and again [[/projects/demo/target]]".to_string();
+        store.write(source, NOW).unwrap();
+        let source_id = store.node("/projects/demo/source").unwrap().id;
+        assert_eq!(store.outbound.get(&source_id).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn explicit_link_to_missing_target_resolves_later() {
+        let mut store = MemoryStore::new();
+        let source = input("/projects/demo/source")
+            .with_link("/projects/demo/target", EdgeRelation::DependsOn);
+        let receipt = store.write(source, NOW).unwrap();
+        assert_eq!(
+            receipt.unresolved_links,
+            vec!["/projects/demo/target".to_string()]
+        );
+
+        write(&mut store, "/projects/demo/target");
+        let source_id = store.node("/projects/demo/source").unwrap().id;
+        let target_id = store.node("/projects/demo/target").unwrap().id;
+        assert!(
+            store
+                .outbound
+                .get(&source_id)
+                .unwrap()
+                .iter()
+                .any(|edge| edge.target == target_id && edge.relation == EdgeRelation::DependsOn)
+        );
+    }
+
+    #[test]
+    fn superseding_hides_old_node_and_points_to_new() {
+        let mut store = MemoryStore::new();
+        write(&mut store, "/projects/demo/old");
+        let receipt = store
+            .write(
+                input("/projects/demo/new").with_supersedes("/projects/demo/old"),
+                NOW + 1,
+            )
+            .unwrap();
+        assert_eq!(receipt.superseded, Some("/projects/demo/old".to_string()));
+        let old = store.node("/projects/demo/old").unwrap();
+        assert_eq!(old.superseded_by, Some(receipt.node_id));
+
+        let new_id = receipt.node_id;
+        let old_id = old.id;
+        assert!(
+            store
+                .outbound
+                .get(&new_id)
+                .unwrap()
+                .iter()
+                .any(|edge| edge.target == old_id && edge.relation == EdgeRelation::Supersedes)
+        );
+    }
+
+    #[test]
+    fn superseding_a_missing_target_fails() {
+        let mut store = MemoryStore::new();
+        let error = store
+            .write(
+                input("/projects/demo/new").with_supersedes("/projects/demo/ghost"),
+                NOW,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            WriteError::Store(StoreError::SupersededTargetNotFound(_))
+        ));
+    }
+
+    #[test]
+    fn rewriting_a_superseded_path_revives_it() {
+        let mut store = MemoryStore::new();
+        write(&mut store, "/projects/demo/old");
+        let new_id = store
+            .write(
+                input("/projects/demo/new").with_supersedes("/projects/demo/old"),
+                NOW + 1,
+            )
+            .unwrap()
+            .node_id;
+        store.write(input("/projects/demo/old"), NOW + 2).unwrap();
+        assert!(
+            store
+                .node("/projects/demo/old")
+                .unwrap()
+                .superseded_by
+                .is_none()
+        );
+        assert!(
+            store
+                .outbound
+                .get(&new_id)
+                .is_none_or(|edges| !edges.iter().any(|e| e.relation == EdgeRelation::Supersedes)),
+            "reviving should remove the stale supersedes edge"
+        );
+    }
+
+    #[test]
+    fn expired_nodes_are_not_readable() {
+        let mut store = MemoryStore::new();
+        let mut short = input("/projects/demo/short");
+        short.ttl_tier = Some(TtlTier::Ephemeral);
+        store.write(short, NOW).unwrap();
+        let path = "/projects/demo/short".to_string();
+
+        let outcomes = store.read(std::slice::from_ref(&path), NOW + 1);
+        assert!(matches!(outcomes[0], ReadOutcome::Found { .. }));
+
+        let outcomes = store.read(
+            &[path],
+            NOW + TtlTier::Ephemeral.base_ttl_secs().unwrap() + 1,
+        );
+        assert!(matches!(outcomes[0], ReadOutcome::Expired { .. }));
+    }
+
+    #[test]
+    fn read_touches_and_extends_ttl_with_a_cap() {
+        let mut store = MemoryStore::new();
+        write(&mut store, "/projects/demo/a");
+        let path = "/projects/demo/a".to_string();
+        let base = TtlTier::Architectural.base_ttl_secs().unwrap();
+
+        store.read(std::slice::from_ref(&path), NOW + 100);
+        let node = store.node(&path).unwrap();
+        assert_eq!(node.access_count, 1);
+        assert_eq!(node.last_accessed_at, NOW + 100);
+        assert_eq!(
+            node.expires_at,
+            Some(NOW + base + base / 4).map(|e| e.min(NOW + 100 + base))
+        );
+    }
+
+    #[test]
+    fn read_reports_missing_paths_and_dedupes() {
+        let mut store = MemoryStore::new();
+        write(&mut store, "/projects/demo/a");
+        let outcomes = store.read(
+            &[
+                "/projects/demo/a".to_string(),
+                "/projects/demo/a".to_string(),
+                "/projects/demo/missing".to_string(),
+            ],
+            NOW,
+        );
+        assert_eq!(outcomes.len(), 2);
+        assert!(matches!(outcomes[1], ReadOutcome::NotFound { .. }));
+    }
+
+    #[test]
+    fn link_add_and_remove() {
+        let mut store = MemoryStore::new();
+        write(&mut store, "/projects/demo/a");
+        write(&mut store, "/projects/demo/b");
+
+        assert!(
+            store
+                .link(
+                    "/projects/demo/a",
+                    "/projects/demo/b",
+                    EdgeRelation::Calls,
+                    false
+                )
+                .unwrap()
+        );
+        // Idempotent add reports no change the second time.
+        assert!(
+            !store
+                .link(
+                    "/projects/demo/a",
+                    "/projects/demo/b",
+                    EdgeRelation::Calls,
+                    false
+                )
+                .unwrap()
+        );
+        assert!(
+            store
+                .link(
+                    "/projects/demo/a",
+                    "/projects/demo/b",
+                    EdgeRelation::Calls,
+                    true
+                )
+                .unwrap()
+        );
+        assert!(
+            !store
+                .link(
+                    "/projects/demo/a",
+                    "/projects/demo/b",
+                    EdgeRelation::Calls,
+                    true
+                )
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn link_rejects_self_and_missing_paths() {
+        let mut store = MemoryStore::new();
+        write(&mut store, "/projects/demo/a");
+        assert!(matches!(
+            store.link(
+                "/projects/demo/a",
+                "/projects/demo/a",
+                EdgeRelation::Calls,
+                false
+            ),
+            Err(StoreError::SelfLink(_))
+        ));
+        assert!(matches!(
+            store.link(
+                "/projects/demo/a",
+                "/projects/demo/ghost",
+                EdgeRelation::Calls,
+                false
+            ),
+            Err(StoreError::LinkTargetNotFound(_))
+        ));
+    }
+
+    #[test]
+    fn forget_removes_everything_that_referenced_the_node() {
+        let mut store = MemoryStore::new();
+        write(&mut store, "/projects/demo/a");
+        write(&mut store, "/projects/demo/b");
+        store
+            .link(
+                "/projects/demo/a",
+                "/projects/demo/b",
+                EdgeRelation::Calls,
+                false,
+            )
+            .unwrap();
+
+        store.forget("/projects/demo/b").unwrap();
+        assert_eq!(store.len(), 1);
+        assert!(store.node("/projects/demo/b").is_none());
+        assert!(store.tag_bitmap("demo").unwrap().len() == 1);
+        let a_id = store.node("/projects/demo/a").unwrap().id;
+        assert!(
+            store
+                .outbound
+                .get(&a_id)
+                .is_none_or(|edges| edges.is_empty())
+        );
+
+        assert!(matches!(
+            store.forget("/projects/demo/b"),
+            Err(StoreError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn read_renders_outbound_and_inbound_scent() {
+        let mut store = MemoryStore::new();
+        write(&mut store, "/projects/demo/a");
+        write(&mut store, "/projects/demo/b");
+        store
+            .link(
+                "/projects/demo/a",
+                "/projects/demo/b",
+                EdgeRelation::DependsOn,
+                false,
+            )
+            .unwrap();
+
+        let outcomes = store.read(&["/projects/demo/a".to_string()], NOW);
+        let ReadOutcome::Found { rendered, .. } = &outcomes[0] else {
+            panic!("expected found");
+        };
+        assert!(rendered.contains("# [ architectural |"));
+        assert!(rendered.contains("Linked Memories (Information Scent)"));
+        assert!(rendered.contains("- OUT [depends_on] -> `/projects/demo/b`"));
+
+        let outcomes = store.read(&["/projects/demo/b".to_string()], NOW);
+        let ReadOutcome::Found { rendered, .. } = &outcomes[0] else {
+            panic!("expected found");
+        };
+        assert!(rendered.contains("- IN  [depends_on] <- `/projects/demo/a`"));
+    }
+
+    #[test]
+    fn superseded_read_shows_warning_banner() {
+        let mut store = MemoryStore::new();
+        write(&mut store, "/projects/demo/old");
+        store
+            .write(
+                input("/projects/demo/new").with_supersedes("/projects/demo/old"),
+                NOW + 1,
+            )
+            .unwrap();
+        let outcomes = store.read(&["/projects/demo/old".to_string()], NOW + 2);
+        let ReadOutcome::Found { rendered, .. } = &outcomes[0] else {
+            panic!("expected found");
+        };
+        assert!(rendered.contains("**SUPERSEDED** by `/projects/demo/new`"));
+    }
+
+    #[test]
+    fn root_prefix_yields_everything() {
+        let mut store = MemoryStore::new();
+        write(&mut store, "/projects/demo/a");
+        let all: Vec<&str> = store
+            .nodes_in_prefix("/")
+            .map(|n| n.path.as_str())
+            .collect();
+        assert_eq!(all, vec!["/projects/demo/a"]);
+    }
+
+    #[test]
+    fn prefix_iteration_respects_segment_boundaries() {
+        let mut store = MemoryStore::new();
+        write(&mut store, "/projects/demo/a");
+        write(&mut store, "/projects/demo-other/b");
+        let paths: Vec<&str> = store
+            .nodes_in_prefix("/projects/demo")
+            .map(|node| node.path.as_str())
+            .collect();
+        assert_eq!(paths, vec!["/projects/demo/a"]);
+    }
+}
