@@ -723,6 +723,16 @@ impl MemoryStore {
         self.nodes.get(&id)
     }
 
+    /// Iterate every node, in unspecified order.
+    pub fn iter_nodes(&self) -> impl Iterator<Item = &MemoryNode> {
+        self.nodes.values()
+    }
+
+    /// Number of graph edges touching a node (outbound + inbound).
+    pub fn edge_count(&self, id: NodeId) -> usize {
+        self.outbound.get(&id).map_or(0, Vec::len) + self.inbound.get(&id).map_or(0, SmallVec::len)
+    }
+
     pub fn paths(&self) -> impl Iterator<Item = (&str, NodeId)> {
         self.paths.iter().map(|(path, id)| (path.as_str(), *id))
     }
