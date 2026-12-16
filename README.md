@@ -6,7 +6,7 @@ MementoFS gives coding agents shared, cross-project long-term memory: atomic not
 
 ## Status
 
-Early development. **Milestone 2 of 4** is implemented:
+Early development. **Milestone 3 of 4** is implemented:
 
 - the domain model (`MemoryNode`, `TtlTier`, `EdgeRelation`)
 - strict write-time contract validation with structured error codes
@@ -14,6 +14,7 @@ Early development. **Milestone 2 of 4** is implemented:
 - the tag bitmap registry and prefix overview summarizer
 - hydrated "Information Scent" rendering on read
 - durability: a CRC-framed append-only WAL, atomic binary snapshots, torn-tail recovery, batched touch flushing and automatic compaction
+- search: field-weighted BM25, tag/path/importance pre-filters, an optional i8 vector index, hybrid scoring and header-only projection; embeddings are persisted with the graph
 
 There is **no daemon and no MCP server yet**, so this is not usable as an agent memory server today. The binary is a placeholder that prints its version.
 
@@ -25,6 +26,16 @@ There is **no daemon and no MCP server yet**, so this is not usable as an agent 
 - Expired nodes are filtered out; reads reinforce access and extend TTL within the tier's horizon.
 - The overview groups active nodes by directory prefix with counts, latest update and top tags.
 - Mutations are appended to a WAL as CRC-checked frames and replayed on startup; snapshots compact the WAL atomically.
+- Search pre-filters with tag bitmaps and path prefixes, ranks with BM25 (and cosine when an embedder is configured), folds in effective importance, and returns headers only.
+
+## Search
+
+`SearchEngine` implements the specification's two-stage Layer 2 lookup: a bitmap/tag + path-prefix + expiry/supersede pre-filter, then scoring.
+
+- Lexical: BM25 (`k1 = 1.2`, `b = 0.75`) with field boosts title 3.0, tags 2.5, summary 2.0, body 1.0; raw scores are normalized as `raw / (raw + 1)`.
+- Semantic (optional): an `Embedder` produces vectors that are L2-normalized, quantized to i8 and compared by cosine similarity. A deterministic `MockEmbedder` ships for tests; an Ollama backend is available behind the `ollama` feature.
+- Ranking: `0.45·semantic + 0.35·lexical + 0.20·importance`, or `0.75·lexical + 0.25·importance` when running lexical-only.
+- Results are projected to headers (path, title, summary, tags, TTL, importance, updated_at, edge count) and never include bodies.
 
 ## Durability
 
@@ -41,9 +52,8 @@ These are design goals. Nothing here is a guarantee of performance, stability or
 
 ## Not yet implemented
 
-- BM25 and vector search, hybrid scoring (Milestone 3)
 - Daemon IPC and the MCP `stdio` server (Milestone 4)
-- Embedding backends (Ollama / ONNX)
+- ONNX / `fastembed` local embedding backend (the Ollama backend exists behind the `ollama` feature)
 
 ## How it is meant to work
 
