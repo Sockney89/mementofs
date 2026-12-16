@@ -1,0 +1,12 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "servers": {
+      "mementofs": {
+        "type": "local",
+        "command": ["mementofs", "mcp"],
+        "protocol": "legacy"
+      }
+    }
+  }
+}
