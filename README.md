@@ -6,7 +6,7 @@ MementoFS gives coding agents shared, cross-project long-term memory: atomic not
 
 ## Status
 
-Early development. **Milestone 4 of 4** of the initial roadmap is implemented, plus the **0.2 hardening** pass:
+Early development. **Milestone 4 of 4** of the initial roadmap is implemented, plus the **0.2 hardening** and **0.3 reliability/data-protection** passes:
 
 - the domain model (`MemoryNode`, `TtlTier`, `EdgeRelation`)
 - strict write-time contract validation with structured error codes
@@ -17,6 +17,7 @@ Early development. **Milestone 4 of 4** of the initial roadmap is implemented, p
 - search: field-weighted BM25, tag/path/importance pre-filters, an optional i8 vector index, hybrid scoring and header-only projection; embeddings are persisted with the graph
 - the shared daemon, local IPC, MCP `stdio` server with the six `memento_*` tools, auto-daemon-spawn, `--standalone` mode and a direct CLI
 - hardening: snapshot backups, hard-kill recovery and concurrency stress tests, same-user verification on both Unix and Windows IPC, and a benchmark suite
+- data protection: a poisoned-store safety state after WAL failures, optional node/WAL limits, portable JSONL export/import, passphrase-encrypted archives, `doctor`, `restore-backup` and `compact`
 
 The API and on-disk formats may still change before 1.0.
 
@@ -33,6 +34,11 @@ mementofs mcp                 # MCP over stdio; auto-starts the daemon if needed
 mementofs mcp --standalone    # single-process MCP server, no daemon
 mementofs call memento_search '{"query":"jwt"}'
 mementofs status --json
+mementofs export --out backup.jsonl          # or --encrypt with MEMENTOFS_PASSPHRASE
+mementofs import --in backup.jsonl
+mementofs doctor --json
+mementofs compact --purge-expired --dry-run
+mementofs restore-backup 1 --yes
 ```
 
 The data directory is `--data-dir <DIR>` or `MEMENTOFS_DATA_DIR`, defaulting to the platform local data directory (`%LOCALAPPDATA%\mementofs` on Windows, `~/.local/share/mementofs` on Linux).
@@ -53,6 +59,10 @@ Copy [`examples/opencode.json`](examples/opencode.json) into your OpenCode confi
 - Mutations are appended to a WAL as CRC-checked frames and replayed on startup; snapshots compact the WAL atomically.
 - Search pre-filters with tag bitmaps and path prefixes, ranks with BM25 (and cosine when an embedder is configured), folds in effective importance, and returns headers only.
 - One daemon serves many concurrent MCP sessions; a second daemon on the same data directory is refused by an exclusive lock.
+- A storage failure poisons the store: it refuses further operations and the daemon stops, so no write is acknowledged without a durable WAL record.
+- Optional `StorageConfig::max_nodes` / `max_wal_bytes` caps reject growth before it exhausts the disk.
+- `mementofs export` / `import` move memories as portable JSONL; `--encrypt` uses a passphrase from `MEMENTOFS_PASSPHRASE` (Argon2id + XChaCha20-Poly1305).
+- `mementofs doctor` verifies snapshot, WAL and backups; `restore-backup` restores a retained snapshot; `compact` purges selected memories and checkpoints the WAL.
 
 ## MCP tools
 
@@ -71,11 +81,16 @@ Copy [`examples/opencode.json`](examples/opencode.json) into your OpenCode confi
 
 Every mutation is recorded in `wal.log` as a versioned, CRC32-checked frame (one frame per logical mutation, so multi-record operations are atomic). Snapshots are written to a temporary file, fsynced and atomically renamed over `snapshot.bin`; the WAL is then reset. Compaction runs when the WAL exceeds 16 MiB or 10,000 records, and on clean shutdown. On startup a torn or corrupt WAL tail is truncated to its last valid frame and reported. The WAL and snapshot formats are versioned but may still change before 1.0.
 
-The daemon listens only on a per-user local endpoint: a Unix domain socket (0600, peer uid checked) on Unix, or a named pipe (client SID checked against the daemon's user) on Windows. There is no network listener. Other OS users are kept out by the OS; processes running as the same user are inside the trust boundary. MementoFS does not encrypt data at rest, so rely on OS full-disk encryption if that matters. A same-user rogue process cannot be fully defended against by any local design.
+The daemon listens only on a per-user local endpoint: a Unix domain socket (0600, peer uid checked) on Unix, or a named pipe (client SID checked against the daemon's user) on Windows. There is no network listener. Other OS users are kept out by the OS; processes running as the same user are inside the trust boundary. The live data directory is not encrypted at rest (use OS full-disk encryption); encrypted *exports* are available for copies that leave the machine. A same-user rogue process cannot be fully defended against by any local design.
 
-### Backup and recovery
+### Backup, export and recovery
 
-Each compaction keeps the previous snapshots as `snapshot.bin.1`, `snapshot.bin.2`, ... (two by default, `StorageConfig::snapshot_backups`). Backups are for **manual** disaster recovery, not automatic fallback: the WAL is truncated after each new snapshot, so an older snapshot can be behind the current WAL. To restore one: stop the daemon, back up the whole data directory, copy the chosen `snapshot.bin.N` over `snapshot.bin`, and expect to lose memories newer than that backup. A corrupt `snapshot.bin` is a hard error, never a silent reset.
+- `mementofs export --out <file>` writes a portable JSONL archive (nodes, edges, pending links, vectors) while the daemon is stopped. `--encrypt` protects it with `MEMENTOFS_PASSPHRASE` (Argon2id key derivation, XChaCha20-Poly1305); `mementofs import --in <file>` restores it (add `--force` to overwrite a non-empty data directory).
+- Each compaction keeps the previous snapshots as `snapshot.bin.1`, `snapshot.bin.2`, ... (two by default, `StorageConfig::snapshot_backups`). `mementofs restore-backup N --yes` archives the current snapshot/WAL and restores backup N; expect to lose memories newer than that backup.
+- `mementofs doctor --json` verifies snapshot, WAL and backup checksums without modifying anything.
+- `mementofs compact [--purge-expired] [--purge-superseded-older-than DAYS] [--dry-run]` applies memory hygiene and checkpoints the WAL.
+
+A corrupt `snapshot.bin` is a hard error, never a silent reset. Keep a copy of exports off the machine if the memories matter.
 
 ## Benchmarks
 
