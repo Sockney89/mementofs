@@ -1,0 +1,210 @@
+//! Atomic binary snapshots of the authoritative store state.
+//!
+//! File layout:
+//!
+//! ```text
+//! magic "MEMFSNAP" (8) + format version u16 LE + crc32 u32 LE + payload len u64 LE + payload
+//! payload = postcard(SnapshotState)
+//! ```
+//!
+//! Writes go to `snapshot.bin.tmp`, are fsynced, and are then atomically
+//! renamed over `snapshot.bin`. Loading is strict: a bad header, checksum or
+//! payload is an error, never a silent reset.
+
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+use super::{FORMAT_VERSION, SNAPSHOT_MAGIC, StorageError, checksum};
+use crate::store::StoreState;
+
+/// Fixed snapshot header length.
+pub const SNAPSHOT_HEADER_LEN: u64 = 8 + 2 + 4 + 8;
+
+/// Everything a snapshot persists.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct SnapshotState {
+    pub format_version: u16,
+    pub saved_at: i64,
+    pub store: StoreState,
+}
+
+/// Write `state` to `path` atomically.
+pub(crate) fn save(path: &Path, state: &SnapshotState) -> Result<(), StorageError> {
+    let payload = postcard::to_stdvec(state)?;
+    let len = u64::try_from(payload.len()).expect("payload length fits u64");
+
+    let mut header = Vec::with_capacity(SNAPSHOT_HEADER_LEN as usize);
+    header.extend_from_slice(SNAPSHOT_MAGIC);
+    header.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+    header.extend_from_slice(&checksum(&payload).to_le_bytes());
+    header.extend_from_slice(&len.to_le_bytes());
+
+    let tmp = path.with_extension("bin.tmp");
+    {
+        let mut file = File::create(&tmp)?;
+        file.write_all(&header)?;
+        file.write_all(&payload)?;
+        file.flush()?;
+        file.sync_all()?;
+    }
+    fs::rename(&tmp, path)?;
+    sync_parent_dir(path)?;
+    Ok(())
+}
+
+/// Load a snapshot, or `None` when the file does not exist.
+pub(crate) fn load(path: &Path) -> Result<Option<SnapshotState>, StorageError> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+
+    if (bytes.len() as u64) < SNAPSHOT_HEADER_LEN {
+        return Err(StorageError::CorruptSnapshot(
+            "file is shorter than the fixed header".to_string(),
+        ));
+    }
+    if &bytes[..8] != SNAPSHOT_MAGIC {
+        return Err(StorageError::CorruptSnapshot("bad magic".to_string()));
+    }
+    let version = u16::from_le_bytes([bytes[8], bytes[9]]);
+    if version != FORMAT_VERSION {
+        return Err(StorageError::UnsupportedVersion {
+            kind: "snapshot",
+            found: version,
+            supported: FORMAT_VERSION,
+        });
+    }
+    let crc = u32::from_le_bytes(bytes[10..14].try_into().expect("4-byte crc"));
+    let len = u64::from_le_bytes(bytes[14..22].try_into().expect("8-byte length"));
+    let payload = &bytes[SNAPSHOT_HEADER_LEN as usize..];
+    if payload.len() as u64 != len {
+        return Err(StorageError::CorruptSnapshot(format!(
+            "payload length mismatch: header says {len}, file has {}",
+            payload.len()
+        )));
+    }
+    if checksum(payload) != crc {
+        return Err(StorageError::CorruptSnapshot(
+            "checksum mismatch".to_string(),
+        ));
+    }
+
+    let state: SnapshotState = postcard::from_bytes(payload).map_err(|error| {
+        StorageError::CorruptSnapshot(format!("cannot decode payload: {error}"))
+    })?;
+    if state.format_version != FORMAT_VERSION {
+        return Err(StorageError::UnsupportedVersion {
+            kind: "snapshot payload",
+            found: state.format_version,
+            supported: FORMAT_VERSION,
+        });
+    }
+    Ok(Some(state))
+}
+
+#[cfg(unix)]
+fn sync_parent_dir(path: &Path) -> Result<(), StorageError> {
+    if let Some(parent) = path.parent() {
+        File::open(parent)?.sync_all()?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn sync_parent_dir(_path: &Path) -> Result<(), StorageError> {
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::contract::WriteInput;
+    use crate::model::TtlTier;
+    use crate::store::MemoryStore;
+
+    fn state() -> SnapshotState {
+        let mut store = MemoryStore::new();
+        store
+            .write(
+                WriteInput::new(
+                    "/projects/demo/a",
+                    "Demo title",
+                    "A sufficiently long one-line summary.",
+                    "Body with [[/projects/demo/b]].",
+                    vec!["demo".to_string(), "test".to_string()],
+                    TtlTier::Sprint,
+                ),
+                1_000,
+            )
+            .unwrap();
+        SnapshotState {
+            format_version: FORMAT_VERSION,
+            saved_at: 1_000,
+            store: store.export_state(),
+        }
+    }
+
+    #[test]
+    fn round_trips_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("snapshot.bin");
+        assert!(load(&path).unwrap().is_none());
+
+        let expected = state();
+        save(&path, &expected).unwrap();
+        let loaded = load(&path).unwrap().unwrap();
+        assert_eq!(loaded, expected);
+        assert!(!dir.path().join("snapshot.bin.tmp").exists());
+    }
+
+    #[test]
+    fn rejects_bad_magic() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("snapshot.bin");
+        save(&path, &state()).unwrap();
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[0] = b'X';
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(matches!(
+            load(&path),
+            Err(StorageError::CorruptSnapshot(reason)) if reason.contains("magic")
+        ));
+    }
+
+    #[test]
+    fn rejects_bad_checksum() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("snapshot.bin");
+        save(&path, &state()).unwrap();
+        let mut bytes = std::fs::read(&path).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xff;
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(matches!(
+            load(&path),
+            Err(StorageError::CorruptSnapshot(reason)) if reason.contains("checksum")
+        ));
+    }
+
+    #[test]
+    fn rejects_unsupported_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("snapshot.bin");
+        save(&path, &state()).unwrap();
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[8..10].copy_from_slice(&42u16.to_le_bytes());
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(matches!(
+            load(&path),
+            Err(StorageError::UnsupportedVersion {
+                kind: "snapshot",
+                ..
+            })
+        ));
+    }
+}

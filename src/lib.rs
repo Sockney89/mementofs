@@ -8,4 +8,5 @@
 pub mod contract;
 pub mod index;
 pub mod model;
+pub mod storage;
 pub mod store;
