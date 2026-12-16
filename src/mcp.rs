@@ -1,0 +1,645 @@
+//! MCP server over JSON-RPC 2.0: handshake, tool catalog and the six
+//! `memento_*` tools.
+//!
+//! The same handler serves the daemon (over IPC) and `--standalone` mode
+//! (over stdio). Messages are handled synchronously against a shared
+//! [`PersistentStore`]; the transport loop lives in `daemon.rs` / `cli.rs`.
+
+use std::sync::Arc;
+
+use parking_lot::Mutex;
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+
+use crate::contract::WriteInput;
+use crate::index::registry;
+use crate::index::search::SearchQuery;
+use crate::model::{EdgeRelation, TtlTier};
+use crate::storage::{PersistentError, PersistentStore};
+use crate::store::{ReadOutcome, WriteError};
+
+/// The daemon's authoritative store, shared by every IPC session.
+pub type SharedStore = Arc<Mutex<PersistentStore>>;
+
+const SUPPORTED_PROTOCOL_VERSIONS: [&str; 4] =
+    ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
+const LATEST_PROTOCOL_VERSION: &str = "2025-11-25";
+
+const INSTRUCTIONS: &str = "MementoFS is a shared cross-project memory. \
+Call memento_overview or memento_search before re-reading repositories, follow scent links \
+with memento_read, and record durable decisions with memento_write.";
+
+/// Per-connection MCP session state.
+#[derive(Debug, Default)]
+pub struct Session {
+    pub initialized: bool,
+}
+
+/// Handle one JSON-RPC message. Returns the reply, or `None` for notifications.
+pub fn handle_message(
+    session: &mut Session,
+    store: &SharedStore,
+    message: Value,
+    now: i64,
+) -> Option<Value> {
+    let Some(object) = message.as_object() else {
+        return Some(error_reply(Value::Null, -32600, "Invalid Request"));
+    };
+    if object.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return Some(error_reply(Value::Null, -32600, "Invalid Request"));
+    }
+    let id = object.get("id").cloned();
+    let Some(method) = object.get("method").and_then(Value::as_str) else {
+        return Some(error_reply(Value::Null, -32600, "Invalid Request"));
+    };
+
+    // Notifications never receive a response.
+    let id = id?;
+    let params = object.get("params").cloned().unwrap_or(Value::Null);
+
+    match method {
+        "initialize" => {
+            session.initialized = true;
+            Some(reply(id, initialize_result(&params)))
+        }
+        "ping" => Some(reply(id, json!({}))),
+        "tools/list" => {
+            if !session.initialized {
+                return Some(error_reply(id, -32002, "Server not initialized"));
+            }
+            Some(reply(id, json!({ "tools": tool_definitions() })))
+        }
+        "tools/call" => {
+            if !session.initialized {
+                return Some(error_reply(id, -32002, "Server not initialized"));
+            }
+            Some(call_tool_message(store, id, &params, now))
+        }
+        _ => Some(error_reply(id, -32601, "Method not found")),
+    }
+}
+
+fn initialize_result(params: &Value) -> Value {
+    let requested = params
+        .get("protocolVersion")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let version = if SUPPORTED_PROTOCOL_VERSIONS.contains(&requested) {
+        requested
+    } else {
+        LATEST_PROTOCOL_VERSION
+    };
+    json!({
+        "protocolVersion": version,
+        "capabilities": { "tools": {} },
+        "serverInfo": { "name": "mementofs", "version": env!("CARGO_PKG_VERSION") },
+        "instructions": INSTRUCTIONS
+    })
+}
+
+fn call_tool_message(store: &SharedStore, id: Value, params: &Value, now: i64) -> Value {
+    let Some(name) = params.get("name").and_then(Value::as_str) else {
+        return error_reply(id, -32602, "Invalid params: missing tool name");
+    };
+    let arguments = params
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+
+    match call_tool(store, name, &arguments, now) {
+        Ok(text) => reply(id, json!({ "content": [{ "type": "text", "text": text }] })),
+        Err(ToolFailure::Params(message)) => error_reply(id, -32602, &message),
+        Err(ToolFailure::Tool(text)) => reply(
+            id,
+            json!({
+                "content": [{ "type": "text", "text": text }],
+                "isError": true
+            }),
+        ),
+    }
+}
+
+enum ToolFailure {
+    /// Malformed tool arguments or unknown tool: JSON-RPC invalid params.
+    Params(String),
+    /// The tool ran and failed: MCP `isError: true` result.
+    Tool(String),
+}
+
+fn call_tool(
+    store: &SharedStore,
+    name: &str,
+    arguments: &Value,
+    now: i64,
+) -> Result<String, ToolFailure> {
+    match name {
+        "memento_overview" => {
+            #[derive(Deserialize, Default)]
+            #[serde(default, deny_unknown_fields)]
+            struct Args {
+                path_prefix: Option<String>,
+                max_tags: Option<usize>,
+            }
+            let args: Args = parse_arguments(arguments)?;
+            let guard = store.lock();
+            let overview = registry::overview(
+                guard.store(),
+                args.path_prefix.as_deref(),
+                args.max_tags.unwrap_or(30),
+                now,
+            );
+            Ok(to_json(&overview))
+        }
+        "memento_search" => {
+            let query: SearchQuery = parse_arguments(arguments)?;
+            let guard = store.lock();
+            let hits = guard.search(&query, now).map_err(|error| {
+                ToolFailure::Tool(
+                    json!({ "code": "ERR_SEARCH", "message": error.to_string() }).to_string(),
+                )
+            })?;
+            Ok(to_json(&hits))
+        }
+        "memento_read" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Args {
+                paths: Vec<String>,
+            }
+            let args: Args = parse_arguments(arguments)?;
+            if args.paths.is_empty() || args.paths.len() > 5 {
+                return Err(ToolFailure::Params(
+                    "paths must contain between 1 and 5 entries".to_string(),
+                ));
+            }
+            let mut guard = store.lock();
+            let outcomes = guard.read(&args.paths, now).map_err(|error| {
+                ToolFailure::Tool(
+                    json!({ "code": "ERR_READ", "message": error.to_string() }).to_string(),
+                )
+            })?;
+            Ok(outcomes
+                .iter()
+                .map(render_read_outcome)
+                .collect::<Vec<_>>()
+                .join("\n\n---\n\n"))
+        }
+        "memento_write" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct LinkArg {
+                target_path: String,
+                relation: EdgeRelation,
+            }
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Args {
+                path: String,
+                title: String,
+                summary: String,
+                body: String,
+                tags: Vec<String>,
+                ttl_tier: Option<TtlTier>,
+                importance: Option<f32>,
+                links: Option<Vec<LinkArg>>,
+                supersedes_path: Option<String>,
+            }
+            let args: Args = parse_arguments(arguments)?;
+            let input = WriteInput {
+                path: args.path,
+                title: args.title,
+                summary: args.summary,
+                body: args.body,
+                tags: args.tags,
+                ttl_tier: args.ttl_tier,
+                importance: args.importance,
+                links: args
+                    .links
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|link| (link.target_path, link.relation))
+                    .collect(),
+                supersedes_path: args.supersedes_path,
+            };
+            let mut guard = store.lock();
+            match guard.write(input, now) {
+                Ok(receipt) => Ok(to_json(&receipt)),
+                Err(PersistentError::Write(WriteError::Contract(errors))) => {
+                    Err(ToolFailure::Tool(json!({ "errors": errors }).to_string()))
+                }
+                Err(error) => Err(ToolFailure::Tool(
+                    json!({ "code": "ERR_WRITE", "message": error.to_string() }).to_string(),
+                )),
+            }
+        }
+        "memento_link" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Args {
+                source_path: String,
+                target_path: String,
+                relation: EdgeRelation,
+                #[serde(default)]
+                remove: bool,
+            }
+            let args: Args = parse_arguments(arguments)?;
+            let mut guard = store.lock();
+            let changed = guard
+                .link(
+                    &args.source_path,
+                    &args.target_path,
+                    args.relation,
+                    args.remove,
+                    now,
+                )
+                .map_err(|error| {
+                    ToolFailure::Tool(
+                        json!({ "code": "ERR_LINK", "message": error.to_string() }).to_string(),
+                    )
+                })?;
+            Ok(json!({ "changed": changed }).to_string())
+        }
+        "memento_forget" => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Args {
+                path: String,
+                reason: Option<String>,
+            }
+            let args: Args = parse_arguments(arguments)?;
+            let mut guard = store.lock();
+            guard.forget(&args.path, now).map_err(|error| {
+                ToolFailure::Tool(
+                    json!({ "code": "ERR_FORGET", "message": error.to_string() }).to_string(),
+                )
+            })?;
+            Ok(json!({ "forgotten": args.path, "reason": args.reason }).to_string())
+        }
+        other => Err(ToolFailure::Params(format!("unknown tool `{other}`"))),
+    }
+}
+
+fn parse_arguments<T: DeserializeOwned>(arguments: &Value) -> Result<T, ToolFailure> {
+    serde_json::from_value(arguments.clone())
+        .map_err(|error| ToolFailure::Params(format!("invalid arguments: {error}")))
+}
+
+fn to_json<T: serde::Serialize>(value: &T) -> String {
+    serde_json::to_string(value).expect("MCP payloads must serialize")
+}
+
+fn render_read_outcome(outcome: &ReadOutcome) -> String {
+    match outcome {
+        ReadOutcome::Found { rendered, .. } => rendered.clone(),
+        ReadOutcome::NotFound { path } => format!("Path not found: `{path}`"),
+        ReadOutcome::Expired { path } => format!("Path expired: `{path}`"),
+    }
+}
+
+fn reply(id: Value, result: Value) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "result": result })
+}
+
+fn error_reply(id: Value, code: i64, message: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": { "code": code, "message": message }
+    })
+}
+
+/// The six-tool MCP catalog with strict input schemas.
+pub fn tool_definitions() -> Value {
+    json!([
+        {
+            "name": "memento_overview",
+            "description": "Layer 1 discovery: virtual directory tree with node counts, latest update and top tags. Does not read bodies.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path_prefix": { "type": "string", "maxLength": 160, "description": "Restrict the view to a virtual path namespace." },
+                    "max_tags": { "type": "integer", "minimum": 0, "maximum": 100, "description": "Maximum tags in the tag cloud (default 30)." }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "memento_search",
+            "description": "Layer 2 hybrid search returning ranked node headers and one-line summaries only, never bodies.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string" },
+                    "tags_all": { "type": "array", "items": { "type": "string" } },
+                    "tags_any": { "type": "array", "items": { "type": "string" } },
+                    "path_prefix": { "type": "string", "maxLength": 160 },
+                    "min_importance": { "type": "number", "minimum": 0, "maximum": 1 },
+                    "include_superseded": { "type": "boolean" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 25 }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "memento_read",
+            "description": "Read 1 to 5 atomic memory bodies with hydrated outbound and inbound Information Scent links.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "paths": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 5 }
+                },
+                "required": ["paths"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "memento_write",
+            "description": "Contract-validated upsert of one atomic memory (max 1200 characters) with tags, TTL tier and optional links.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "maxLength": 160, "description": "e.g. /projects/<repo>/<topic>/<slug>" },
+                    "title": { "type": "string", "minLength": 3, "maxLength": 80 },
+                    "summary": { "type": "string", "minLength": 20, "maxLength": 120 },
+                    "body": { "type": "string", "minLength": 1, "maxLength": 1200 },
+                    "tags": { "type": "array", "items": { "type": "string", "maxLength": 32 }, "minItems": 2, "maxItems": 8 },
+                    "ttl_tier": { "type": "string", "enum": ["ephemeral", "sprint", "architectural", "permanent"] },
+                    "importance": { "type": "number", "minimum": 0, "maximum": 1 },
+                    "links": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "target_path": { "type": "string" },
+                                "relation": { "type": "string", "enum": ["relates_to", "depends_on", "implements", "calls", "supersedes"] }
+                            },
+                            "required": ["target_path", "relation"],
+                            "additionalProperties": false
+                        }
+                    },
+                    "supersedes_path": { "type": "string" }
+                },
+                "required": ["path", "title", "summary", "body", "tags", "ttl_tier"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "memento_link",
+            "description": "Add or remove a typed graph edge between two existing virtual paths without rewriting bodies.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "source_path": { "type": "string" },
+                    "target_path": { "type": "string" },
+                    "relation": { "type": "string", "enum": ["relates_to", "depends_on", "implements", "calls", "supersedes"] },
+                    "remove": { "type": "boolean" }
+                },
+                "required": ["source_path", "target_path", "relation"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "memento_forget",
+            "description": "Delete an obsolete or scratch memory by virtual path.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "reason": { "type": "string" }
+                },
+                "required": ["path"],
+                "additionalProperties": false
+            }
+        }
+    ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::StorageConfig;
+
+    fn test_store() -> (SharedStore, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _) = PersistentStore::open(StorageConfig::new(dir.path())).unwrap();
+        (Arc::new(Mutex::new(store)), dir)
+    }
+
+    fn request(id: u64, method: &str, params: Value) -> Value {
+        json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })
+    }
+
+    fn call(session: &mut Session, store: &SharedStore, name: &str, arguments: Value) -> Value {
+        handle_message(
+            session,
+            store,
+            request(
+                10,
+                "tools/call",
+                json!({ "name": name, "arguments": arguments }),
+            ),
+            1_000,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn initialize_negotiates_a_supported_version() {
+        let (store, _dir) = test_store();
+        let mut session = Session::default();
+        let response = handle_message(
+            &mut session,
+            &store,
+            request(
+                1,
+                "initialize",
+                json!({ "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "test", "version": "0" } }),
+            ),
+            0,
+        )
+        .unwrap();
+        assert_eq!(response["result"]["protocolVersion"], "2025-06-18");
+        assert!(response["result"]["capabilities"]["tools"].is_object());
+        assert_eq!(response["result"]["serverInfo"]["name"], "mementofs");
+        assert!(session.initialized);
+    }
+
+    #[test]
+    fn unknown_version_falls_back_to_latest() {
+        let (store, _dir) = test_store();
+        let mut session = Session::default();
+        let response = handle_message(
+            &mut session,
+            &store,
+            request(1, "initialize", json!({ "protocolVersion": "1999-01-01" })),
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            response["result"]["protocolVersion"],
+            LATEST_PROTOCOL_VERSION
+        );
+    }
+
+    #[test]
+    fn tools_are_listed_with_strict_schemas() {
+        let (store, _dir) = test_store();
+        let mut session = Session::default();
+        handle_message(&mut session, &store, request(1, "initialize", json!({})), 0);
+        let response =
+            handle_message(&mut session, &store, request(2, "tools/list", json!({})), 0).unwrap();
+        let tools = response["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 6);
+        for tool in tools {
+            assert_eq!(tool["inputSchema"]["additionalProperties"], false);
+            assert!(tool["inputSchema"]["type"] == "object");
+        }
+    }
+
+    #[test]
+    fn notifications_get_no_reply() {
+        let (store, _dir) = test_store();
+        let mut session = Session::default();
+        let reply = handle_message(
+            &mut session,
+            &store,
+            json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+            0,
+        );
+        assert!(reply.is_none());
+    }
+
+    #[test]
+    fn tools_require_initialize() {
+        let (store, _dir) = test_store();
+        let mut session = Session::default();
+        let response =
+            handle_message(&mut session, &store, request(1, "tools/list", json!({})), 0).unwrap();
+        assert_eq!(response["error"]["code"], -32002);
+    }
+
+    #[test]
+    fn write_search_read_round_trip() {
+        let (store, _dir) = test_store();
+        let mut session = Session::default();
+        handle_message(&mut session, &store, request(1, "initialize", json!({})), 0);
+
+        let written = call(
+            &mut session,
+            &store,
+            "memento_write",
+            json!({
+                "path": "/projects/demo/auth/jwt",
+                "title": "JWT contract",
+                "summary": "RS256 token contract between service A and service B.",
+                "body": "Validated against [[/projects/demo/auth/jwks]].",
+                "tags": ["demo", "auth"],
+                "ttl_tier": "architectural"
+            }),
+        );
+        assert!(written["result"]["isError"].is_null());
+        let receipt: Value =
+            serde_json::from_str(written["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(receipt["path"], "/projects/demo/auth/jwt");
+
+        let found = call(
+            &mut session,
+            &store,
+            "memento_search",
+            json!({ "query": "jwt contract", "tags_all": ["auth"] }),
+        );
+        let hits: Value =
+            serde_json::from_str(found["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(hits[0]["path"], "/projects/demo/auth/jwt");
+        assert!(hits[0].get("body").is_none());
+
+        let read = call(
+            &mut session,
+            &store,
+            "memento_read",
+            json!({ "paths": ["/projects/demo/auth/jwt"] }),
+        );
+        let text = read["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("Title: JWT contract"));
+    }
+
+    #[test]
+    fn contract_errors_are_tool_errors() {
+        let (store, _dir) = test_store();
+        let mut session = Session::default();
+        handle_message(&mut session, &store, request(1, "initialize", json!({})), 0);
+
+        let response = call(
+            &mut session,
+            &store,
+            "memento_write",
+            json!({
+                "path": "bad",
+                "title": "x",
+                "summary": "short",
+                "body": "",
+                "tags": [],
+                "ttl_tier": "sprint"
+            }),
+        );
+        assert_eq!(response["result"]["isError"], true);
+        let text = response["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("ERR_INVALID_PATH"));
+        assert!(text.contains("ERR_INVALID_TAGS"));
+    }
+
+    #[test]
+    fn malformed_arguments_are_protocol_errors() {
+        let (store, _dir) = test_store();
+        let mut session = Session::default();
+        handle_message(&mut session, &store, request(1, "initialize", json!({})), 0);
+        let response = call(
+            &mut session,
+            &store,
+            "memento_read",
+            json!({ "paths": "not-an-array" }),
+        );
+        assert_eq!(response["error"]["code"], -32602);
+    }
+
+    #[test]
+    fn unknown_method_and_tool_are_reported() {
+        let (store, _dir) = test_store();
+        let mut session = Session::default();
+        handle_message(&mut session, &store, request(1, "initialize", json!({})), 0);
+        let response =
+            handle_message(&mut session, &store, request(2, "nope", json!({})), 0).unwrap();
+        assert_eq!(response["error"]["code"], -32601);
+
+        let response = call(&mut session, &store, "nope", json!({}));
+        assert_eq!(response["error"]["code"], -32602);
+    }
+
+    #[test]
+    fn overview_tool_returns_directories() {
+        let (store, _dir) = test_store();
+        let mut session = Session::default();
+        handle_message(&mut session, &store, request(1, "initialize", json!({})), 0);
+        call(
+            &mut session,
+            &store,
+            "memento_write",
+            json!({
+                "path": "/projects/demo/a",
+                "title": "Demo",
+                "summary": "A sufficiently long one-line summary.",
+                "body": "body",
+                "tags": ["demo", "x"],
+                "ttl_tier": "sprint"
+            }),
+        );
+        let overview = call(&mut session, &store, "memento_overview", json!({}));
+        let view: Value =
+            serde_json::from_str(overview["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(view["total_nodes"], 1);
+        assert_eq!(view["directories"][0]["path"], "/projects");
+    }
+}
