@@ -8,7 +8,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -178,6 +178,9 @@ pub async fn run(data_dir: PathBuf) -> Result<(), BoxError> {
 }
 
 /// Ask a running daemon to snapshot and exit.
+///
+/// Returns only once the daemon has released the data-directory lock, so
+/// maintenance commands can run immediately afterwards.
 pub async fn stop(data_dir: &Path) -> Result<(), BoxError> {
     let endpoint = Endpoint::for_data_dir(data_dir);
     let mut stream = ipc::connect(&endpoint).await?;
@@ -187,7 +190,21 @@ pub async fn stop(data_dir: &Path) -> Result<(), BoxError> {
     if let Some(line) = ipc::read_message(&mut reader).await? {
         println!("{line}");
     }
-    Ok(())
+
+    // The reply is sent before the final snapshot; wait for the LOCK itself.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        match DataDirLock::acquire(data_dir) {
+            Ok(lock) => {
+                drop(lock);
+                return Ok(());
+            }
+            Err(_) if Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
 }
 
 /// Snapshot of daemon state for `mementofs status`.

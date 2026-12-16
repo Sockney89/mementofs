@@ -134,7 +134,11 @@ pub fn wait_until_stopped(data_dir: &Path) {
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         if status(data_dir)["running"] == false {
-            return;
+            // The IPC endpoint closes before the daemon releases its lock.
+            if let Ok(lock) = mementofs::daemon::DataDirLock::acquire(data_dir) {
+                drop(lock);
+                return;
+            }
         }
         assert!(Instant::now() < deadline, "daemon did not stop in time");
         std::thread::sleep(Duration::from_millis(50));
