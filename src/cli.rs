@@ -12,12 +12,13 @@
 //! mementofs compact             purge selected memories and checkpoint the WAL
 //! ```
 
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, Stdio};
 use std::time::{Duration, Instant};
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
+use clap_complete::{Shell, generate};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
@@ -25,7 +26,7 @@ use tokio::io::{AsyncBufRead, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use crate::daemon::{self, DataDirLock};
 use crate::ipc::{self, Endpoint, IpcStream};
 use crate::storage::{PersistentStore, StorageConfig};
-use crate::{archive, maintenance};
+use crate::{archive, maintenance, service};
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -58,9 +59,33 @@ enum Command {
     Call {
         /// MCP tool name, e.g. memento_search.
         tool: String,
-        /// Tool arguments as a JSON object.
-        #[arg(default_value = "{}")]
-        arguments: String,
+        /// Tool arguments as a JSON object, `@file`, or `-` for stdin.
+        arguments: Option<String>,
+        /// Override one argument, e.g. --arg query=jwt --arg limit=5.
+        #[arg(long = "arg", value_name = "KEY=VALUE")]
+        arg: Vec<String>,
+        /// Pretty-print JSON output.
+        #[arg(long)]
+        pretty: bool,
+    },
+    /// List the MCP tools exposed by the server.
+    Tools {
+        /// Machine-readable full schemas.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print OpenCode and AGENTS.md setup snippets.
+    Init,
+    /// Generate shell completions.
+    Completions {
+        /// Target shell.
+        #[arg(value_enum)]
+        shell: Shell,
+    },
+    /// Manage the optional per-user background service.
+    Service {
+        #[command(subcommand)]
+        action: ServiceAction,
     },
     /// Show whether the daemon is running and its basic stats.
     Status {
@@ -117,6 +142,20 @@ enum Command {
     },
 }
 
+#[derive(Debug, Subcommand)]
+enum ServiceAction {
+    /// Install and start the per-user service.
+    Install {
+        /// Print the artifact and commands instead of installing.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Stop and remove the per-user service.
+    Uninstall,
+    /// Show whether the service is installed and running.
+    Status,
+}
+
 /// Parse the CLI and run the requested command.
 pub async fn run() -> Result<(), BoxError> {
     #[cfg(windows)]
@@ -140,9 +179,18 @@ pub async fn run() -> Result<(), BoxError> {
                 run_bridge(data_dir).await?;
             }
         }
-        Command::Call { tool, arguments } => {
-            run_call(&data_dir, &tool, &arguments).await?;
+        Command::Call {
+            tool,
+            arguments,
+            arg,
+            pretty,
+        } => {
+            run_call(&data_dir, &tool, arguments.as_deref(), &arg, pretty).await?;
         }
+        Command::Tools { json } => run_tools(json)?,
+        Command::Init => run_init(),
+        Command::Completions { shell } => run_completions(shell),
+        Command::Service { action } => run_service(&data_dir, action).await?,
         Command::Status { json } => {
             let status = daemon::status(&data_dir).await;
             print_status(&status, json);
@@ -316,20 +364,14 @@ fn spawn_daemon(data_dir: &Path) -> io::Result<std::process::Child> {
     command.spawn()
 }
 
-async fn run_call(data_dir: &Path, tool: &str, arguments: &str) -> Result<(), BoxError> {
-    let arguments: Value = serde_json::from_str(arguments).map_err(|error| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("invalid JSON arguments: {error}"),
-        )
-    })?;
-    if !arguments.is_object() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "tool arguments must be a JSON object",
-        )
-        .into());
-    }
+async fn run_call(
+    data_dir: &Path,
+    tool: &str,
+    arguments: Option<&str>,
+    overrides: &[String],
+    pretty: bool,
+) -> Result<(), BoxError> {
+    let arguments = build_arguments(arguments, overrides)?;
 
     daemon::ensure_data_dir(data_dir)?;
     let endpoint = Endpoint::for_data_dir(data_dir);
@@ -367,7 +409,14 @@ async fn run_call(data_dir: &Path, tool: &str, arguments: &str) -> Result<(), Bo
     }
     let result = &response["result"];
     let text = result["content"][0]["text"].as_str().unwrap_or("");
-    println!("{text}");
+    if pretty {
+        match serde_json::from_str::<Value>(text) {
+            Ok(value) => println!("{}", serde_json::to_string_pretty(&value)?),
+            Err(_) => println!("{text}"),
+        }
+    } else {
+        println!("{text}");
+    }
     if result["isError"].as_bool() == Some(true) {
         return Err(io::Error::other("tool call reported an error").into());
     }
@@ -533,6 +582,123 @@ fn run_compact(
     Ok(())
 }
 
+async fn run_service(data_dir: &Path, action: ServiceAction) -> Result<(), BoxError> {
+    if !service::supported() {
+        return Err(io::Error::other(
+            "service installation is supported on linux, macos and windows",
+        )
+        .into());
+    }
+    let spec = service::ServiceSpec::current(data_dir)?;
+    match action {
+        ServiceAction::Install { dry_run } => {
+            if dry_run {
+                println!("{}", service::dry_run(&spec));
+            } else {
+                service::install(&spec)?;
+                println!(
+                    "installed the per-user mementofs service ({})",
+                    service::platform()
+                );
+            }
+        }
+        ServiceAction::Uninstall => {
+            service::uninstall()?;
+            println!("removed the per-user mementofs service");
+        }
+        ServiceAction::Status => {
+            let mut status = service::status()?;
+            status["daemon_running"] = daemon::status(data_dir).await["running"].clone();
+            println!("{}", serde_json::to_string_pretty(&status)?);
+        }
+    }
+    Ok(())
+}
+
+fn build_arguments(arguments: Option<&str>, overrides: &[String]) -> Result<Value, BoxError> {
+    let mut value = match arguments {
+        None => json!({}),
+        Some("-") => {
+            let mut text = String::new();
+            io::stdin().read_to_string(&mut text)?;
+            parse_argument_object(&text)?
+        }
+        Some(raw) if raw.starts_with('@') => {
+            parse_argument_object(&std::fs::read_to_string(&raw[1..])?)?
+        }
+        Some(raw) => parse_argument_object(raw)?,
+    };
+
+    let object = value
+        .as_object_mut()
+        .expect("parse_argument_object guarantees an object");
+    for entry in overrides {
+        let (key, raw) = entry.split_once('=').ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("--arg expects key=value, got `{entry}`"),
+            )
+        })?;
+        if key.is_empty() {
+            return Err(
+                io::Error::new(io::ErrorKind::InvalidInput, "--arg key must not be empty").into(),
+            );
+        }
+        // Values are JSON when valid (`5`, `true`, `["a"]`), otherwise strings.
+        let parsed = serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.to_string()));
+        object.insert(key.to_string(), parsed);
+    }
+    Ok(value)
+}
+
+fn parse_argument_object(text: &str) -> Result<Value, BoxError> {
+    if text.trim().is_empty() {
+        return Ok(json!({}));
+    }
+    let value: Value = serde_json::from_str(text).map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid JSON arguments: {error}"),
+        )
+    })?;
+    if !value.is_object() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "tool arguments must be a JSON object",
+        )
+        .into());
+    }
+    Ok(value)
+}
+
+fn run_tools(as_json: bool) -> Result<(), BoxError> {
+    let definitions = crate::mcp::tool_definitions();
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&definitions)?);
+        return Ok(());
+    }
+    for tool in definitions.as_array().expect("tool list is an array") {
+        println!(
+            "{:<20} {}",
+            tool["name"].as_str().unwrap_or(""),
+            tool["description"].as_str().unwrap_or("")
+        );
+    }
+    Ok(())
+}
+
+fn run_init() {
+    println!("# OpenCode configuration (opencode.json)\n");
+    println!("{}", include_str!("../examples/opencode.json"));
+    println!("\n# AGENTS.md snippet\n");
+    println!("{}", include_str!("../examples/AGENTS.md"));
+}
+
+fn run_completions(shell: Shell) {
+    let mut command = Cli::command();
+    generate(shell, &mut command, "mementofs", &mut io::stdout());
+}
+
 async fn read_response<R>(reader: &mut R, id: u64) -> Result<Value, BoxError>
 where
     R: AsyncBufRead + Unpin,
@@ -566,5 +732,44 @@ fn print_status(status: &Value, as_json: bool) {
     }
     if let Some(endpoint) = status["endpoint"].as_str() {
         println!("endpoint: {endpoint}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arguments_merge_and_parse_overrides() {
+        let args = build_arguments(
+            Some(r#"{"query":"base","limit":1}"#),
+            &[
+                "limit=5".to_string(),
+                "query=jwt".to_string(),
+                "flag=true".to_string(),
+                "tags=[\"a\"]".to_string(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(args["limit"], json!(5));
+        assert_eq!(args["query"], json!("jwt"));
+        assert_eq!(args["flag"], json!(true));
+        assert_eq!(args["tags"], json!(["a"]));
+    }
+
+    #[test]
+    fn arguments_can_come_from_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("args.json");
+        std::fs::write(&path, r#"{"query":"from-file"}"#).unwrap();
+        let args = build_arguments(Some(&format!("@{}", path.display())), &[]).unwrap();
+        assert_eq!(args["query"], "from-file");
+    }
+
+    #[test]
+    fn invalid_arguments_are_rejected() {
+        assert!(build_arguments(None, &["missing-equals".to_string()]).is_err());
+        assert!(build_arguments(Some("[1,2]"), &[]).is_err());
+        assert!(build_arguments(Some("{not json}"), &[]).is_err());
     }
 }

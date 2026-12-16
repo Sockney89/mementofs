@@ -17,6 +17,7 @@ pub mod store;
 
 mod archive;
 mod maintenance;
+mod service;
 
 /// Current Unix timestamp in seconds.
 pub fn unix_now() -> i64 {
