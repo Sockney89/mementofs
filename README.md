@@ -6,7 +6,7 @@ MementoFS gives coding agents shared, cross-project long-term memory: atomic not
 
 ## Status
 
-Early development. **Milestone 4 of 4** of the initial roadmap is implemented:
+Early development. **Milestone 4 of 4** of the initial roadmap is implemented, plus the **0.2 hardening** pass:
 
 - the domain model (`MemoryNode`, `TtlTier`, `EdgeRelation`)
 - strict write-time contract validation with structured error codes
@@ -16,6 +16,7 @@ Early development. **Milestone 4 of 4** of the initial roadmap is implemented:
 - durability: a CRC-framed append-only WAL, atomic binary snapshots, torn-tail recovery, batched touch flushing and automatic compaction
 - search: field-weighted BM25, tag/path/importance pre-filters, an optional i8 vector index, hybrid scoring and header-only projection; embeddings are persisted with the graph
 - the shared daemon, local IPC, MCP `stdio` server with the six `memento_*` tools, auto-daemon-spawn, `--standalone` mode and a direct CLI
+- hardening: snapshot backups, hard-kill recovery and concurrency stress tests, same-user verification on both Unix and Windows IPC, and a benchmark suite
 
 The API and on-disk formats may still change before 1.0.
 
@@ -70,7 +71,20 @@ Copy [`examples/opencode.json`](examples/opencode.json) into your OpenCode confi
 
 Every mutation is recorded in `wal.log` as a versioned, CRC32-checked frame (one frame per logical mutation, so multi-record operations are atomic). Snapshots are written to a temporary file, fsynced and atomically renamed over `snapshot.bin`; the WAL is then reset. Compaction runs when the WAL exceeds 16 MiB or 10,000 records, and on clean shutdown. On startup a torn or corrupt WAL tail is truncated to its last valid frame and reported. The WAL and snapshot formats are versioned but may still change before 1.0.
 
-The daemon listens only on a per-user local endpoint: a Unix domain socket (0600, peer uid checked) on Unix, or a named pipe on Windows. There is no network listener. Other OS users are kept out by the OS; processes running as the same user are inside the trust boundary. MementoFS does not encrypt data at rest, so rely on OS full-disk encryption if that matters. A same-user rogue process cannot be fully defended against by any local design.
+The daemon listens only on a per-user local endpoint: a Unix domain socket (0600, peer uid checked) on Unix, or a named pipe (client SID checked against the daemon's user) on Windows. There is no network listener. Other OS users are kept out by the OS; processes running as the same user are inside the trust boundary. MementoFS does not encrypt data at rest, so rely on OS full-disk encryption if that matters. A same-user rogue process cannot be fully defended against by any local design.
+
+### Backup and recovery
+
+Each compaction keeps the previous snapshots as `snapshot.bin.1`, `snapshot.bin.2`, ... (two by default, `StorageConfig::snapshot_backups`). Backups are for **manual** disaster recovery, not automatic fallback: the WAL is truncated after each new snapshot, so an older snapshot can be behind the current WAL. To restore one: stop the daemon, back up the whole data directory, copy the chosen `snapshot.bin.N` over `snapshot.bin`, and expect to lose memories newer than that backup. A corrupt `snapshot.bin` is a hard error, never a silent reset.
+
+## Benchmarks
+
+```sh
+cargo bench                                        # in-process store/search/persistence
+cargo test --release --test mcp_e2e ipc_latency -- --ignored --nocapture   # IPC round trips
+```
+
+Criterion measures the in-memory store, BM25/hybrid search and WAL/snapshot paths. The ignored latency harness reports median/p95/max for 1 and 4 concurrent MCP clients. Results are hardware-specific and are deliberately not asserted against the specification's targets; the 5 ms figure remains a target to be measured, not a claim.
 
 ## What we're aiming for (goals, not promises)
 
