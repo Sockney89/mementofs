@@ -7,14 +7,15 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use roaring::RoaringBitmap;
+use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 
-use crate::contract::{ContractError, WriteInput, validate};
+use crate::contract::{ContractError, WriteInput, extract_wikilinks, validate};
 use crate::model::{EdgeRelation, MemoryNode, NodeId, SECS_PER_DAY};
 
 /// Where an edge came from, so a body rewrite only removes wikilink edges.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum EdgeOrigin {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum EdgeOrigin {
     Explicit,
     Wikilink,
 }
@@ -32,11 +33,39 @@ struct Backlink {
     relation: EdgeRelation,
 }
 
-#[derive(Debug, Clone)]
-struct PendingLink {
-    source: NodeId,
-    relation: EdgeRelation,
-    origin: EdgeOrigin,
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct PendingLink {
+    pub source: NodeId,
+    pub relation: EdgeRelation,
+    pub origin: EdgeOrigin,
+}
+
+/// An outbound edge in the authoritative snapshot state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct StateEdge {
+    pub source: NodeId,
+    pub target: NodeId,
+    pub relation: EdgeRelation,
+    pub origin: EdgeOrigin,
+}
+
+/// A forward link waiting for its target path in the authoritative snapshot state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct StatePending {
+    pub path: String,
+    pub source: NodeId,
+    pub relation: EdgeRelation,
+    pub origin: EdgeOrigin,
+}
+
+/// Authoritative store data. Derived structures (path map, tag bitmaps,
+/// inbound and outbound adjacency) are rebuilt on import.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct StoreState {
+    pub next_id: NodeId,
+    pub nodes: Vec<MemoryNode>,
+    pub edges: Vec<StateEdge>,
+    pub pending: Vec<StatePending>,
 }
 
 /// Errors raised by graph operations (as opposed to contract violations).
@@ -337,6 +366,12 @@ impl MemoryStore {
             .paths
             .remove(path)
             .ok_or_else(|| StoreError::NotFound(path.to_string()))?;
+        self.remove_node_by_id(id);
+        Ok(())
+    }
+
+    fn remove_node_by_id(&mut self, id: NodeId) -> Option<MemoryNode> {
+        self.paths.retain(|_, mapped| *mapped != id);
 
         for edge in self.outbound.remove(&id).unwrap_or_default() {
             if let Some(backlinks) = self.inbound.get_mut(&edge.target) {
@@ -351,7 +386,8 @@ impl MemoryStore {
         self.outbound.retain(|_, edges| !edges.is_empty());
         self.inbound.retain(|_, backlinks| !backlinks.is_empty());
 
-        if let Some(node) = self.nodes.remove(&id) {
+        let node = self.nodes.remove(&id);
+        if let Some(node) = &node {
             for tag in &node.tags {
                 if let Some(bitmap) = self.tags.get_mut(tag) {
                     bitmap.remove(id);
@@ -361,7 +397,7 @@ impl MemoryStore {
         }
 
         self.remove_pending_for_source(id);
-        Ok(())
+        node
     }
 
     /// Read 1..N paths in one call, touching each found node.
@@ -394,6 +430,277 @@ impl MemoryStore {
         }
 
         outcomes
+    }
+
+    // ------------------------------------------------------------------
+    // Persistence support (used by the storage layer for replay)
+    // ------------------------------------------------------------------
+
+    /// Export authoritative state. Derived indexes are rebuilt on import.
+    pub(crate) fn export_state(&self) -> StoreState {
+        let mut nodes: Vec<MemoryNode> = self.nodes.values().cloned().collect();
+        nodes.sort_by_key(|node| node.id);
+
+        let mut edges: Vec<StateEdge> = self
+            .outbound
+            .iter()
+            .flat_map(|(source, edges)| {
+                edges.iter().map(move |edge| StateEdge {
+                    source: *source,
+                    target: edge.target,
+                    relation: edge.relation,
+                    origin: edge.origin,
+                })
+            })
+            .collect();
+        edges.sort_by(|a, b| {
+            (a.source, a.target, a.relation.as_str()).cmp(&(
+                b.source,
+                b.target,
+                b.relation.as_str(),
+            ))
+        });
+
+        let mut pending: Vec<StatePending> = self
+            .unresolved
+            .iter()
+            .flat_map(|(path, links)| {
+                links.iter().map(move |link| StatePending {
+                    path: path.clone(),
+                    source: link.source,
+                    relation: link.relation,
+                    origin: link.origin,
+                })
+            })
+            .collect();
+        pending.sort_by(|a, b| {
+            (a.path.as_str(), a.source, a.relation.as_str()).cmp(&(
+                b.path.as_str(),
+                b.source,
+                b.relation.as_str(),
+            ))
+        });
+
+        StoreState {
+            next_id: self.next_id,
+            nodes,
+            edges,
+            pending,
+        }
+    }
+
+    /// Rebuild a store from authoritative state.
+    pub(crate) fn from_state(state: StoreState) -> Self {
+        let mut store = Self {
+            next_id: state.next_id,
+            ..Self::default()
+        };
+        for node in state.nodes {
+            store.paths.insert(node.path.clone(), node.id);
+            for tag in &node.tags {
+                store.tags.entry(tag.clone()).or_default().insert(node.id);
+            }
+            store.next_id = store.next_id.max(node.id.saturating_add(1));
+            store.nodes.insert(node.id, node);
+        }
+        for edge in state.edges {
+            store
+                .outbound
+                .entry(edge.source)
+                .or_default()
+                .push(TrackedEdge {
+                    target: edge.target,
+                    relation: edge.relation,
+                    origin: edge.origin,
+                });
+            store
+                .inbound
+                .entry(edge.target)
+                .or_default()
+                .push(Backlink {
+                    source: edge.source,
+                    relation: edge.relation,
+                });
+        }
+        for pending in state.pending {
+            store
+                .unresolved
+                .entry(pending.path)
+                .or_default()
+                .push(PendingLink {
+                    source: pending.source,
+                    relation: pending.relation,
+                    origin: pending.origin,
+                });
+        }
+        store
+    }
+
+    /// Apply a recorded upsert exactly, without re-running the contract validator.
+    pub(crate) fn replay_upsert(
+        &mut self,
+        node: MemoryNode,
+        explicit_edges: Vec<(String, EdgeRelation)>,
+    ) {
+        let id = node.id;
+
+        if let Some(existing) = self.paths.get(&node.path).copied() {
+            if existing != id {
+                self.remove_node_by_id(existing);
+            }
+        }
+        if self.nodes.contains_key(&id) {
+            let old_tags = self
+                .nodes
+                .get(&id)
+                .map(|node| node.tags.clone())
+                .unwrap_or_default();
+            for tag in &old_tags {
+                if let Some(bitmap) = self.tags.get_mut(tag) {
+                    bitmap.remove(id);
+                }
+            }
+            self.tags.retain(|_, bitmap| !bitmap.is_empty());
+            self.remove_outbound_by_origin(id, EdgeOrigin::Wikilink);
+            self.remove_pending_for_source(id);
+        }
+
+        let path = node.path.clone();
+        let body = node.body.clone();
+        for tag in &node.tags {
+            self.tags.entry(tag.clone()).or_default().insert(id);
+        }
+        self.paths.insert(path.clone(), id);
+        self.nodes.insert(id, node);
+        self.next_id = self.next_id.max(id.saturating_add(1));
+
+        if let Some(pending) = self.unresolved.remove(&path) {
+            for link in pending {
+                if link.source != id && self.nodes.contains_key(&link.source) {
+                    self.add_edge(link.source, id, link.relation, link.origin);
+                }
+            }
+        }
+
+        for (target_path, relation) in explicit_edges {
+            match self.paths.get(&target_path).copied() {
+                Some(target) if target == id => {}
+                Some(target) => self.add_edge(id, target, relation, EdgeOrigin::Explicit),
+                None => self
+                    .unresolved
+                    .entry(target_path)
+                    .or_default()
+                    .push(PendingLink {
+                        source: id,
+                        relation,
+                        origin: EdgeOrigin::Explicit,
+                    }),
+            }
+        }
+
+        for target_path in extract_wikilinks(&body).0 {
+            match self.paths.get(&target_path).copied() {
+                Some(target) if target == id => {}
+                Some(target) => {
+                    self.add_edge(id, target, EdgeRelation::RelatesTo, EdgeOrigin::Wikilink);
+                }
+                None => self
+                    .unresolved
+                    .entry(target_path)
+                    .or_default()
+                    .push(PendingLink {
+                        source: id,
+                        relation: EdgeRelation::RelatesTo,
+                        origin: EdgeOrigin::Wikilink,
+                    }),
+            }
+        }
+    }
+
+    /// Apply a recorded deletion, including its cascading edge cleanup.
+    pub(crate) fn replay_delete(&mut self, id: NodeId) {
+        self.remove_node_by_id(id);
+    }
+
+    /// Apply a recorded explicit edge addition.
+    pub(crate) fn replay_link(&mut self, source: NodeId, target: NodeId, relation: EdgeRelation) {
+        if source != target && self.nodes.contains_key(&source) && self.nodes.contains_key(&target)
+        {
+            self.add_edge(source, target, relation, EdgeOrigin::Explicit);
+        }
+    }
+
+    /// Remove every edge between a pair of nodes (the spec's `UnlinkNodes`).
+    pub(crate) fn replay_unlink(&mut self, source: NodeId, target: NodeId) {
+        let relations: Vec<EdgeRelation> = self
+            .outbound
+            .get(&source)
+            .map(|edges| {
+                edges
+                    .iter()
+                    .filter(|edge| edge.target == target)
+                    .map(|edge| edge.relation)
+                    .collect()
+            })
+            .unwrap_or_default();
+        for relation in relations {
+            self.remove_edge(source, target, relation);
+        }
+    }
+
+    /// Remove a single typed edge between two nodes.
+    pub(crate) fn replay_unlink_relation(
+        &mut self,
+        source: NodeId,
+        target: NodeId,
+        relation: EdgeRelation,
+    ) {
+        self.remove_edge(source, target, relation);
+    }
+
+    /// Apply a recorded supersede marker.
+    pub(crate) fn replay_mark_superseded(&mut self, old_id: NodeId, new_id: NodeId) {
+        if self.nodes.contains_key(&old_id) && self.nodes.contains_key(&new_id) {
+            self.add_edge(
+                new_id,
+                old_id,
+                EdgeRelation::Supersedes,
+                EdgeOrigin::Explicit,
+            );
+            if let Some(old) = self.nodes.get_mut(&old_id) {
+                old.superseded_by = Some(new_id);
+            }
+        }
+    }
+
+    /// Apply absolute access/TTL values from a recorded touch batch.
+    pub(crate) fn replay_touch(
+        &mut self,
+        id: NodeId,
+        access_count: u32,
+        accessed_at: i64,
+        expires_at: Option<i64>,
+    ) {
+        if let Some(node) = self.nodes.get_mut(&id) {
+            node.access_count = access_count;
+            node.last_accessed_at = accessed_at;
+            node.expires_at = expires_at;
+        }
+    }
+
+    /// Remove nodes whose TTL expired more than `grace_secs` ago.
+    pub fn purge_expired(&mut self, now: i64, grace_secs: i64) -> usize {
+        let horizon = now.saturating_sub(grace_secs);
+        let ids: Vec<NodeId> = self
+            .nodes
+            .values()
+            .filter(|node| node.expires_at.is_some_and(|expires| expires < horizon))
+            .map(|node| node.id)
+            .collect();
+        for id in &ids {
+            self.remove_node_by_id(*id);
+        }
+        ids.len()
     }
 
     // ------------------------------------------------------------------
