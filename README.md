@@ -19,6 +19,7 @@ Early development. **Milestone 4 of 4** of the initial roadmap is implemented, p
 - hardening: snapshot backups, hard-kill recovery and concurrency stress tests, same-user verification on both Unix and Windows IPC, and a benchmark suite
 - data protection: a poisoned-store safety state after WAL failures, optional node/WAL limits, portable JSONL export/import, passphrase-encrypted archives, `doctor`, `restore-backup` and `compact`
 - scale: an incremental directory/tag index (overview no longer scans the corpus), postings-driven BM25 with a bounded top-K heap, 100k-node benchmarks and a memory-footprint harness
+- integration: dual-era MCP (`server/discover` and stateless 2026-07-28 requests alongside the legacy handshake), CLI argument helpers, tool listing, setup snippets, completions and a per-user service installer
 
 The API and on-disk formats may still change before 1.0.
 
@@ -34,6 +35,11 @@ mementofs daemon --stop       # snapshot and stop it
 mementofs mcp                 # MCP over stdio; auto-starts the daemon if needed
 mementofs mcp --standalone    # single-process MCP server, no daemon
 mementofs call memento_search '{"query":"jwt"}'
+mementofs call memento_write --arg path=/projects/demo/a --arg title=Demo --arg summary="A long enough summary." --arg body=body --arg 'tags=["demo","x"]' --arg ttl_tier=sprint
+mementofs tools --json
+mementofs init                          # OpenCode + AGENTS.md snippets
+mementofs completions powershell
+mementofs service install --dry-run     # per-user service artifact
 mementofs status --json
 mementofs export --out backup.jsonl          # or --encrypt with MEMENTOFS_PASSPHRASE
 mementofs import --in backup.jsonl
@@ -48,7 +54,9 @@ The data directory is `--data-dir <DIR>` or `MEMENTOFS_DATA_DIR`, defaulting to 
 
 ## OpenCode setup
 
-Copy [`examples/opencode.json`](examples/opencode.json) into your OpenCode configuration and [`examples/AGENTS.md`](examples/AGENTS.md) into your project's agent instructions. OpenCode V2 expects MCP servers under `mcp.servers`; the example sets `"protocol": "legacy"` because MementoFS speaks the classic `initialize` handshake (the 2026-07-28 `server/discover` probe is not implemented).
+Copy [`examples/opencode.json`](examples/opencode.json) into your OpenCode configuration and [`examples/AGENTS.md`](examples/AGENTS.md) into your project's agent instructions. OpenCode V2 expects MCP servers under `mcp.servers`. MementoFS is dual-era: it answers the 2026-07-28 `server/discover` probe and serves stateless modern requests, while older clients keep using the `initialize` handshake.
+
+For an always-on daemon, `mementofs service install` registers a per-user service (systemd user unit, launchd agent, or Windows logon task); `--dry-run` prints exactly what it would write or execute.
 
 ## What works today
 
@@ -67,7 +75,7 @@ Copy [`examples/opencode.json`](examples/opencode.json) into your OpenCode confi
 
 ## MCP tools
 
-`memento_overview`, `memento_search`, `memento_read`, `memento_write`, `memento_link`, `memento_forget`; schemas and behavior are defined in [`MEMENTOFS_SPEC.md`](MEMENTOFS_SPEC.md) section 9.
+`memento_overview`, `memento_search`, `memento_read`, `memento_write`, `memento_link`, `memento_forget`; schemas and behavior are defined in [`MEMENTOFS_SPEC.md`](MEMENTOFS_SPEC.md) section 9. The server speaks both MCP eras: the legacy `initialize` handshake and the stateless 2026-07-28 revision (`server/discover`, per-request `_meta`, `resultType`).
 
 ## Search
 
@@ -115,8 +123,6 @@ These are design goals. Nothing here is a guarantee of performance, stability or
 ## Not yet implemented
 
 - ONNX / `fastembed` local embedding backend (the Ollama backend exists behind the `ollama` feature)
-- MCP 2026-07-28 discovery (`server/discover`); the classic handshake is used with `protocol: "legacy"`
-- Optional per-user background service installation (systemd user unit, launchd agent, Windows logon task)
 - App-level encryption at rest
 - Body offloading / memory tiering, and WAND-style pruning for queries that match most nodes
 

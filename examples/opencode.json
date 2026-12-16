@@ -4,8 +4,7 @@
     "servers": {
       "mementofs": {
         "type": "local",
-        "command": ["mementofs", "mcp"],
-        "protocol": "legacy"
+        "command": ["mementofs", "mcp"]
       }
     }
   }
