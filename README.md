@@ -18,6 +18,7 @@ Early development. **Milestone 4 of 4** of the initial roadmap is implemented, p
 - the shared daemon, local IPC, MCP `stdio` server with the six `memento_*` tools, auto-daemon-spawn, `--standalone` mode and a direct CLI
 - hardening: snapshot backups, hard-kill recovery and concurrency stress tests, same-user verification on both Unix and Windows IPC, and a benchmark suite
 - data protection: a poisoned-store safety state after WAL failures, optional node/WAL limits, portable JSONL export/import, passphrase-encrypted archives, `doctor`, `restore-backup` and `compact`
+- scale: an incremental directory/tag index (overview no longer scans the corpus), postings-driven BM25 with a bounded top-K heap, 100k-node benchmarks and a memory-footprint harness
 
 The API and on-disk formats may still change before 1.0.
 
@@ -55,7 +56,7 @@ Copy [`examples/opencode.json`](examples/opencode.json) into your OpenCode confi
 - `[[/virtual/path]]` wikilinks are extracted from bodies and resolved immediately or when the target appears later.
 - Nodes can supersede older nodes; superseded nodes are hidden from the overview and flagged with a banner when read.
 - Expired nodes are filtered out; reads reinforce access and extend TTL within the tier's horizon.
-- The overview groups active nodes by directory prefix with counts, latest update and top tags.
+- The overview groups active nodes by directory prefix with counts, latest update and top tags, maintained incrementally so its cost does not grow with the corpus.
 - Mutations are appended to a WAL as CRC-checked frames and replayed on startup; snapshots compact the WAL atomically.
 - Search pre-filters with tag bitmaps and path prefixes, ranks with BM25 (and cosine when an embedder is configured), folds in effective importance, and returns headers only.
 - One daemon serves many concurrent MCP sessions; a second daemon on the same data directory is refused by an exclusive lock.
@@ -76,6 +77,7 @@ Copy [`examples/opencode.json`](examples/opencode.json) into your OpenCode confi
 - Semantic (optional): an `Embedder` produces vectors that are L2-normalized, quantized to i8 and compared by cosine similarity. A deterministic `MockEmbedder` ships for tests; an Ollama backend is available behind the `ollama` feature.
 - Ranking: `0.45·semantic + 0.35·lexical + 0.20·importance`, or `0.75·lexical + 0.25·importance` when running lexical-only.
 - Results are projected to headers (path, title, summary, tags, TTL, importance, updated_at, edge count) and never include bodies.
+- Lexical scoring walks only the postings of the query terms and keeps a bounded top-K heap; hybrid mode still visits the candidate set to compute cosine similarity.
 
 ## Durability and local security
 
@@ -99,7 +101,7 @@ cargo bench                                        # in-process store/search/per
 cargo test --release --test mcp_e2e ipc_latency -- --ignored --nocapture   # IPC round trips
 ```
 
-Criterion measures the in-memory store, BM25/hybrid search and WAL/snapshot paths. The ignored latency harness reports median/p95/max for 1 and 4 concurrent MCP clients. Results are hardware-specific and are deliberately not asserted against the specification's targets; the 5 ms figure remains a target to be measured, not a claim.
+Criterion measures the in-memory store, BM25/hybrid search and WAL/snapshot paths. The ignored latency harness reports median/p95/max for 1 and 4 concurrent MCP clients. Results are hardware-specific and are deliberately not asserted against the specification's targets; the 5 ms figure remains a target to be measured, not a claim. Current numbers and methodology: [`BENCHMARKS.md`](BENCHMARKS.md).
 
 ## What we're aiming for (goals, not promises)
 
@@ -116,6 +118,7 @@ These are design goals. Nothing here is a guarantee of performance, stability or
 - MCP 2026-07-28 discovery (`server/discover`); the classic handshake is used with `protocol: "legacy"`
 - Optional per-user background service installation (systemd user unit, launchd agent, Windows logon task)
 - App-level encryption at rest
+- Body offloading / memory tiering, and WAND-style pruning for queries that match most nodes
 
 ## Architecture
 
