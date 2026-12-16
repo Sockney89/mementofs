@@ -25,11 +25,18 @@ const SUPPORTED_PROTOCOL_VERSIONS: [&str; 4] =
     ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
 const LATEST_PROTOCOL_VERSION: &str = "2025-11-25";
 
+/// Stateless MCP revision (no initialize handshake, per-request `_meta`).
+const MODERN_PROTOCOL_VERSION: &str = "2026-07-28";
+const META_PROTOCOL_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
+const META_SERVER_INFO: &str = "io.modelcontextprotocol/serverInfo";
+const CACHE_TTL_MS: u64 = 60_000;
+const CACHE_SCOPE: &str = "private";
+
 const INSTRUCTIONS: &str = "MementoFS is a shared cross-project memory. \
 Call memento_overview or memento_search before re-reading repositories, follow scent links \
 with memento_read, and record durable decisions with memento_write.";
 
-/// Per-connection MCP session state.
+/// Per-connection MCP session state (legacy era only).
 #[derive(Debug, Default)]
 pub struct Session {
     pub initialized: bool,
@@ -57,6 +64,31 @@ pub fn handle_message(
     let id = id?;
     let params = object.get("params").cloned().unwrap_or(Value::Null);
 
+    // Discovery is modern-only but answered leniently: a stdio probe without
+    // `_meta` must still learn whether this server speaks the modern era.
+    if method == "server/discover" {
+        return Some(reply(id, discover_result()));
+    }
+
+    if let Some(version) = modern_version(&params) {
+        if version != MODERN_PROTOCOL_VERSION {
+            return Some(unsupported_version_error(id, version));
+        }
+        return Some(match method {
+            "tools/list" => reply(
+                id,
+                complete(json!({
+                    "tools": tool_definitions(),
+                    "ttlMs": CACHE_TTL_MS,
+                    "cacheScope": CACHE_SCOPE
+                })),
+            ),
+            "tools/call" => call_tool_message(store, id, &params, now, true),
+            _ => error_reply(id, -32601, "Method not found"),
+        });
+    }
+
+    // Legacy era: initialize handshake, then session-scoped calls.
     match method {
         "initialize" => {
             session.initialized = true;
@@ -73,10 +105,49 @@ pub fn handle_message(
             if !session.initialized {
                 return Some(error_reply(id, -32002, "Server not initialized"));
             }
-            Some(call_tool_message(store, id, &params, now))
+            Some(call_tool_message(store, id, &params, now, false))
         }
         _ => Some(error_reply(id, -32601, "Method not found")),
     }
+}
+
+fn modern_version(params: &Value) -> Option<&str> {
+    params.get("_meta")?.get(META_PROTOCOL_VERSION)?.as_str()
+}
+
+fn server_meta() -> Value {
+    json!({
+        META_SERVER_INFO: { "name": "mementofs", "version": env!("CARGO_PKG_VERSION") }
+    })
+}
+
+/// Add the fields every modern (2026-07-28) result must carry.
+fn complete(mut result: Value) -> Value {
+    result["resultType"] = json!("complete");
+    result["_meta"] = server_meta();
+    result
+}
+
+fn discover_result() -> Value {
+    complete(json!({
+        "supportedVersions": [MODERN_PROTOCOL_VERSION],
+        "capabilities": { "tools": {} },
+        "instructions": INSTRUCTIONS,
+        "ttlMs": CACHE_TTL_MS,
+        "cacheScope": CACHE_SCOPE
+    }))
+}
+
+fn unsupported_version_error(id: Value, requested: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": -32022,
+            "message": "Unsupported protocol version",
+            "data": { "supported": [MODERN_PROTOCOL_VERSION], "requested": requested }
+        }
+    })
 }
 
 fn initialize_result(params: &Value) -> Value {
@@ -97,7 +168,13 @@ fn initialize_result(params: &Value) -> Value {
     })
 }
 
-fn call_tool_message(store: &SharedStore, id: Value, params: &Value, now: i64) -> Value {
+fn call_tool_message(
+    store: &SharedStore,
+    id: Value,
+    params: &Value,
+    now: i64,
+    modern: bool,
+) -> Value {
     let Some(name) = params.get("name").and_then(Value::as_str) else {
         return error_reply(id, -32602, "Invalid params: missing tool name");
     };
@@ -106,15 +183,20 @@ fn call_tool_message(store: &SharedStore, id: Value, params: &Value, now: i64) -
         .cloned()
         .unwrap_or_else(|| json!({}));
 
+    let finish = |result: Value| if modern { complete(result) } else { result };
+
     match call_tool(store, name, &arguments, now) {
-        Ok(text) => reply(id, json!({ "content": [{ "type": "text", "text": text }] })),
+        Ok(text) => reply(
+            id,
+            finish(json!({ "content": [{ "type": "text", "text": text }] })),
+        ),
         Err(ToolFailure::Params(message)) => error_reply(id, -32602, &message),
         Err(ToolFailure::Tool(text)) => reply(
             id,
-            json!({
+            finish(json!({
                 "content": [{ "type": "text", "text": text }],
                 "isError": true
-            }),
+            })),
         ),
     }
 }
@@ -613,6 +695,102 @@ mod tests {
 
         let response = call(&mut session, &store, "nope", json!({}));
         assert_eq!(response["error"]["code"], -32602);
+    }
+
+    fn modern_params() -> Value {
+        json!({
+            "_meta": {
+                META_PROTOCOL_VERSION: MODERN_PROTOCOL_VERSION,
+                "io.modelcontextprotocol/clientInfo": { "name": "test", "version": "0" },
+                "io.modelcontextprotocol/clientCapabilities": {}
+            }
+        })
+    }
+
+    #[test]
+    fn modern_discover_and_stateless_tools() {
+        let (store, _dir) = test_store();
+        let mut session = Session::default();
+
+        let discover = handle_message(
+            &mut session,
+            &store,
+            request(1, "server/discover", modern_params()),
+            0,
+        )
+        .unwrap();
+        assert_eq!(discover["result"]["resultType"], "complete");
+        assert_eq!(
+            discover["result"]["supportedVersions"][0],
+            MODERN_PROTOCOL_VERSION
+        );
+        assert!(discover["result"]["_meta"][META_SERVER_INFO].is_object());
+        assert_eq!(discover["result"]["capabilities"]["tools"], json!({}));
+        assert!(discover["result"]["ttlMs"].is_number());
+        assert_eq!(discover["result"]["cacheScope"], "private");
+
+        // No initialize: modern requests are stateless.
+        let list = handle_message(
+            &mut session,
+            &store,
+            request(2, "tools/list", modern_params()),
+            0,
+        )
+        .unwrap();
+        assert_eq!(list["result"]["resultType"], "complete");
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 6);
+        assert_eq!(list["result"]["cacheScope"], "private");
+        assert!(!session.initialized);
+
+        let mut params = modern_params();
+        params["name"] = json!("memento_write");
+        params["arguments"] = json!({
+            "path": "/projects/demo/modern",
+            "title": "Modern note",
+            "summary": "A sufficiently long one-line summary.",
+            "body": "body",
+            "tags": ["demo", "modern"],
+            "ttl_tier": "sprint"
+        });
+        let written =
+            handle_message(&mut session, &store, request(3, "tools/call", params), 0).unwrap();
+        assert_eq!(written["result"]["resultType"], "complete");
+        assert!(written["result"]["isError"].is_null());
+    }
+
+    #[test]
+    fn modern_unsupported_version_is_reported() {
+        let (store, _dir) = test_store();
+        let mut session = Session::default();
+        let params = json!({ "_meta": { META_PROTOCOL_VERSION: "1900-01-01" } });
+        let response =
+            handle_message(&mut session, &store, request(1, "tools/list", params), 0).unwrap();
+        assert_eq!(response["error"]["code"], -32022);
+        assert_eq!(response["error"]["data"]["requested"], "1900-01-01");
+        assert_eq!(
+            response["error"]["data"]["supported"][0],
+            MODERN_PROTOCOL_VERSION
+        );
+    }
+
+    #[test]
+    fn mixed_era_requests_coexist() {
+        let (store, _dir) = test_store();
+        let mut session = Session::default();
+        handle_message(&mut session, &store, request(1, "initialize", json!({})), 0).unwrap();
+
+        let modern = handle_message(
+            &mut session,
+            &store,
+            request(2, "tools/list", modern_params()),
+            0,
+        )
+        .unwrap();
+        assert_eq!(modern["result"]["resultType"], "complete");
+
+        let legacy =
+            handle_message(&mut session, &store, request(3, "tools/list", json!({})), 0).unwrap();
+        assert!(legacy["result"].get("resultType").is_none());
     }
 
     #[test]
