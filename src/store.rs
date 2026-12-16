@@ -15,6 +15,7 @@ use crate::model::{EdgeRelation, MemoryNode, NodeId, SECS_PER_DAY};
 
 /// Where an edge came from, so a body rewrite only removes wikilink edges.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum EdgeOrigin {
     Explicit,
     Wikilink,
@@ -695,6 +696,36 @@ impl MemoryStore {
             .nodes
             .values()
             .filter(|node| node.expires_at.is_some_and(|expires| expires < horizon))
+            .map(|node| node.id)
+            .collect();
+        for id in &ids {
+            self.remove_node_by_id(*id);
+        }
+        ids.len()
+    }
+
+    /// Count nodes whose TTL elapsed at `now`.
+    pub fn count_expired(&self, now: i64) -> usize {
+        self.nodes
+            .values()
+            .filter(|node| node.is_expired(now))
+            .count()
+    }
+
+    /// Count superseded nodes last updated before `cutoff`.
+    pub fn count_superseded_older_than(&self, cutoff: i64) -> usize {
+        self.nodes
+            .values()
+            .filter(|node| node.is_superseded() && node.updated_at < cutoff)
+            .count()
+    }
+
+    /// Remove superseded nodes last updated before `cutoff`.
+    pub fn purge_superseded_older_than(&mut self, cutoff: i64) -> usize {
+        let ids: Vec<NodeId> = self
+            .nodes
+            .values()
+            .filter(|node| node.is_superseded() && node.updated_at < cutoff)
             .map(|node| node.id)
             .collect();
         for id in &ids {

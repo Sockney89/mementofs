@@ -98,6 +98,8 @@ pub struct WalWriter {
     writer: BufWriter<File>,
     bytes: u64,
     records: u64,
+    #[cfg(test)]
+    fail_after: Option<u64>,
 }
 
 impl WalWriter {
@@ -122,11 +124,23 @@ impl WalWriter {
             writer: BufWriter::new(file),
             bytes,
             records: 0,
+            #[cfg(test)]
+            fail_after: None,
         })
     }
 
     /// Append one frame, optionally fsyncing it.
     pub fn append(&mut self, frame: &WalFrame, sync: SyncPolicy) -> Result<(), StorageError> {
+        #[cfg(test)]
+        if let Some(remaining) = self.fail_after.as_mut() {
+            if *remaining == 0 {
+                return Err(StorageError::Io(io::Error::other(
+                    "injected WAL append failure",
+                )));
+            }
+            *remaining -= 1;
+        }
+
         let payload = postcard::to_stdvec(frame)?;
         let len = u32::try_from(payload.len()).map_err(|_| StorageError::CorruptWal {
             offset: self.bytes,
@@ -164,6 +178,13 @@ impl WalWriter {
     /// Records appended by this writer since it was opened or reset.
     pub fn records(&self) -> u64 {
         self.records
+    }
+
+    /// Truncate the WAL and rewrite its header (used after a snapshot).
+    /// Test hook: fail the append after `appends` successful ones.
+    #[cfg(test)]
+    pub(crate) fn fail_after(&mut self, appends: u64) {
+        self.fail_after = Some(appends);
     }
 
     /// Truncate the WAL and rewrite its header (used after a snapshot).
