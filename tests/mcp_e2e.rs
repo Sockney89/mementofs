@@ -284,6 +284,48 @@ fn supersede_through_mcp_hides_old_and_honors_include_superseded() {
     assert!(McpClient::text(&read).contains("**SUPERSEDED** by `/projects/demo/design/new`"));
 }
 
+fn modern_meta() -> Value {
+    json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientInfo": { "name": "e2e", "version": "0" },
+        "io.modelcontextprotocol/clientCapabilities": {}
+    })
+}
+
+#[test]
+fn modern_stateless_session_without_initialize() {
+    let dir = tempfile::tempdir().unwrap();
+    let _guard = DaemonGuard::new(dir.path());
+    let mut client = McpClient::spawn(dir.path(), false);
+
+    // No initialize handshake: the 2026-07-28 era is stateless.
+    let discover = client.request("server/discover", json!({ "_meta": modern_meta() }));
+    assert_eq!(discover["result"]["resultType"], "complete");
+    assert_eq!(discover["result"]["supportedVersions"][0], "2026-07-28");
+
+    let list = client.request("tools/list", json!({ "_meta": modern_meta() }));
+    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 6);
+    assert_eq!(list["result"]["cacheScope"], "private");
+
+    let write = client.request(
+        "tools/call",
+        json!({
+            "name": "memento_write",
+            "arguments": {
+                "path": "/projects/modern/demo/a",
+                "title": "Modern note",
+                "summary": "A sufficiently long one-line summary.",
+                "body": "body",
+                "tags": ["modern", "demo"],
+                "ttl_tier": "sprint"
+            },
+            "_meta": modern_meta()
+        }),
+    );
+    assert_eq!(write["result"]["resultType"], "complete");
+    assert!(write["result"]["isError"].is_null());
+}
+
 #[test]
 #[ignore = "latency harness; run with: cargo test --release --test mcp_e2e ipc_latency -- --ignored --nocapture"]
 fn ipc_latency() {
