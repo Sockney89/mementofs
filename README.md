@@ -6,7 +6,7 @@ MementoFS gives coding agents shared, cross-project long-term memory: atomic not
 
 ## Status
 
-Early development. **Milestone 3 of 4** is implemented:
+Early development. **Milestone 4 of 4** of the initial roadmap is implemented:
 
 - the domain model (`MemoryNode`, `TtlTier`, `EdgeRelation`)
 - strict write-time contract validation with structured error codes
@@ -15,8 +15,32 @@ Early development. **Milestone 3 of 4** is implemented:
 - hydrated "Information Scent" rendering on read
 - durability: a CRC-framed append-only WAL, atomic binary snapshots, torn-tail recovery, batched touch flushing and automatic compaction
 - search: field-weighted BM25, tag/path/importance pre-filters, an optional i8 vector index, hybrid scoring and header-only projection; embeddings are persisted with the graph
+- the shared daemon, local IPC, MCP `stdio` server with the six `memento_*` tools, auto-daemon-spawn, `--standalone` mode and a direct CLI
 
-There is **no daemon and no MCP server yet**, so this is not usable as an agent memory server today. The binary is a placeholder that prints its version.
+The API and on-disk formats may still change before 1.0.
+
+## Install and use
+
+```sh
+cargo install --path .
+```
+
+```sh
+mementofs daemon              # start the shared daemon (foreground)
+mementofs daemon --stop       # snapshot and stop it
+mementofs mcp                 # MCP over stdio; auto-starts the daemon if needed
+mementofs mcp --standalone    # single-process MCP server, no daemon
+mementofs call memento_search '{"query":"jwt"}'
+mementofs status --json
+```
+
+The data directory is `--data-dir <DIR>` or `MEMENTOFS_DATA_DIR`, defaulting to the platform local data directory (`%LOCALAPPDATA%\mementofs` on Windows, `~/.local/share/mementofs` on Linux).
+
+`mementofs call` is the no-MCP-registration interface: any agent with a shell can use the memory. `mementofs mcp` gives MCP clients the same six tools over stdio.
+
+## OpenCode setup
+
+Copy [`examples/opencode.json`](examples/opencode.json) into your OpenCode configuration and [`examples/AGENTS.md`](examples/AGENTS.md) into your project's agent instructions. OpenCode V2 expects MCP servers under `mcp.servers`; the example sets `"protocol": "legacy"` because MementoFS speaks the classic `initialize` handshake (the 2026-07-28 `server/discover` probe is not implemented).
 
 ## What works today
 
@@ -27,6 +51,11 @@ There is **no daemon and no MCP server yet**, so this is not usable as an agent 
 - The overview groups active nodes by directory prefix with counts, latest update and top tags.
 - Mutations are appended to a WAL as CRC-checked frames and replayed on startup; snapshots compact the WAL atomically.
 - Search pre-filters with tag bitmaps and path prefixes, ranks with BM25 (and cosine when an embedder is configured), folds in effective importance, and returns headers only.
+- One daemon serves many concurrent MCP sessions; a second daemon on the same data directory is refused by an exclusive lock.
+
+## MCP tools
+
+`memento_overview`, `memento_search`, `memento_read`, `memento_write`, `memento_link`, `memento_forget`; schemas and behavior are defined in [`MEMENTOFS_SPEC.md`](MEMENTOFS_SPEC.md) section 9.
 
 ## Search
 
@@ -37,9 +66,11 @@ There is **no daemon and no MCP server yet**, so this is not usable as an agent 
 - Ranking: `0.45·semantic + 0.35·lexical + 0.20·importance`, or `0.75·lexical + 0.25·importance` when running lexical-only.
 - Results are projected to headers (path, title, summary, tags, TTL, importance, updated_at, edge count) and never include bodies.
 
-## Durability
+## Durability and local security
 
 Every mutation is recorded in `wal.log` as a versioned, CRC32-checked frame (one frame per logical mutation, so multi-record operations are atomic). Snapshots are written to a temporary file, fsynced and atomically renamed over `snapshot.bin`; the WAL is then reset. Compaction runs when the WAL exceeds 16 MiB or 10,000 records, and on clean shutdown. On startup a torn or corrupt WAL tail is truncated to its last valid frame and reported. The WAL and snapshot formats are versioned but may still change before 1.0.
+
+The daemon listens only on a per-user local endpoint: a Unix domain socket (0600, peer uid checked) on Unix, or a named pipe on Windows. There is no network listener. Other OS users are kept out by the OS; processes running as the same user are inside the trust boundary. MementoFS does not encrypt data at rest, so rely on OS full-disk encryption if that matters. A same-user rogue process cannot be fully defended against by any local design.
 
 ## What we're aiming for (goals, not promises)
 
@@ -52,10 +83,12 @@ These are design goals. Nothing here is a guarantee of performance, stability or
 
 ## Not yet implemented
 
-- Daemon IPC and the MCP `stdio` server (Milestone 4)
 - ONNX / `fastembed` local embedding backend (the Ollama backend exists behind the `ollama` feature)
+- MCP 2026-07-28 discovery (`server/discover`); the classic handshake is used with `protocol: "legacy"`
+- Optional per-user background service installation (systemd user unit, launchd agent, Windows logon task)
+- App-level encryption at rest
 
-## How it is meant to work
+## Architecture
 
 ```text
 MCP client (agent)  --stdio-->  mementofs mcp  --local IPC-->  mementofs daemon
@@ -65,7 +98,7 @@ MCP client (agent)  --stdio-->  mementofs mcp  --local IPC-->  mementofs daemon
                                                          snapshot.bin + wal.log
 ```
 
-The daemon will own the authoritative in-memory graph; MCP bridge processes multiplex agent sessions into it. See [`MEMENTOFS_SPEC.md`](MEMENTOFS_SPEC.md) for the full design.
+The daemon owns the authoritative in-memory graph and the exclusive data-directory lock; MCP bridge processes multiplex agent sessions into it. `mementofs call` talks to the same daemon. See [`MEMENTOFS_SPEC.md`](MEMENTOFS_SPEC.md) for the full design.
 
 ## Development
 
