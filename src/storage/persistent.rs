@@ -1,8 +1,11 @@
 //! The durable facade: one `MemoryStore` backed by a WAL and periodic snapshots.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use crate::contract::WriteInput;
+use crate::contract::{WriteInput, validate};
+use crate::index::search::{SearchEngine, SearchError, SearchHit, SearchQuery};
+use crate::index::vector::{EmbedError, Embedder};
 use crate::model::{EdgeRelation, NodeId};
 use crate::store::{MemoryStore, ReadOutcome, StoreError, WriteError, WriteReceipt};
 
@@ -56,6 +59,10 @@ pub enum PersistentError {
     Store(#[from] StoreError),
     #[error(transparent)]
     Storage(#[from] StorageError),
+    #[error(transparent)]
+    Embed(#[from] EmbedError),
+    #[error(transparent)]
+    Search(#[from] SearchError),
 }
 
 /// A memory store whose mutations are appended to a WAL and periodically
@@ -68,6 +75,7 @@ pub struct PersistentStore {
     config: StorageConfig,
     store: MemoryStore,
     wal: WalWriter,
+    search: SearchEngine,
     pending_touches: Vec<(NodeId, u32, i64, Option<i64>)>,
     records_since_snapshot: u64,
 }
@@ -78,6 +86,24 @@ impl PersistentStore {
     /// A torn/corrupt WAL tail is truncated to its last valid frame and
     /// reported in [`RecoveryReport`]. A corrupt snapshot is a hard error.
     pub fn open(config: StorageConfig) -> Result<(Self, RecoveryReport), StorageError> {
+        Self::open_inner(config, None)
+    }
+
+    /// Open a data directory with semantic search enabled.
+    ///
+    /// Persisted vectors are preserved even without an embedder; the embedder
+    /// is needed to embed queries and new writes.
+    pub fn open_with_embedder(
+        config: StorageConfig,
+        embedder: Box<dyn Embedder>,
+    ) -> Result<(Self, RecoveryReport), StorageError> {
+        Self::open_inner(config, Some(embedder))
+    }
+
+    fn open_inner(
+        config: StorageConfig,
+        embedder: Option<Box<dyn Embedder>>,
+    ) -> Result<(Self, RecoveryReport), StorageError> {
         std::fs::create_dir_all(&config.data_dir)?;
 
         let snapshot_path = config.data_dir.join(SNAPSHOT_FILE);
@@ -88,6 +114,10 @@ impl PersistentStore {
             .as_ref()
             .map(|state| MemoryStore::from_state(state.store.clone()))
             .unwrap_or_default();
+        let mut vectors: HashMap<NodeId, Vec<i8>> = snapshot
+            .as_ref()
+            .map(|state| state.vectors.iter().cloned().collect())
+            .unwrap_or_default();
 
         let replay = wal::replay(&wal_path)?;
         if replay.file_len > replay.valid_offset {
@@ -96,7 +126,11 @@ impl PersistentStore {
         }
         for record in &replay.records {
             apply_record(&mut store, record);
+            apply_vector_record(&mut vectors, record);
         }
+
+        let mut search = SearchEngine::new(embedder);
+        search.rebuild(&store, vectors.into_iter().collect());
 
         let wal = WalWriter::open(&wal_path)?;
         let report = RecoveryReport {
@@ -112,6 +146,7 @@ impl PersistentStore {
                 config,
                 store,
                 wal,
+                search,
                 pending_touches: Vec::new(),
                 records_since_snapshot,
             },
@@ -127,11 +162,25 @@ impl PersistentStore {
         &self.config.data_dir
     }
 
+    /// Deterministic quantized vector state (diagnostics and tests).
+    pub fn vector_state(&self) -> Vec<(NodeId, Vec<i8>)> {
+        self.search.vector_state()
+    }
+
+    /// Hybrid search over the durable store.
+    pub fn search(&self, query: &SearchQuery, now: i64) -> Result<Vec<SearchHit>, SearchError> {
+        self.search.search(&self.store, query, now)
+    }
+
     /// Validate and apply a write, then append its WAL records.
     ///
     /// If the WAL append fails, the in-memory state is already mutated and the
     /// error is returned: the caller must treat the store as unusable.
     pub fn write(&mut self, input: WriteInput, now: i64) -> Result<WriteReceipt, PersistentError> {
+        // Validate before embedding or mutating so a bad payload costs nothing.
+        validate(&input).map_err(WriteError::Contract)?;
+        let embedding = self.search.embed(&embedding_text(&input))?;
+
         let previous = self.store.node(&input.path).cloned();
         let explicit_edges = input.links.clone();
         let receipt = self.store.write(input, now)?;
@@ -152,10 +201,11 @@ impl PersistentStore {
             .node(&receipt.path)
             .cloned()
             .expect("a successful write must leave its node in the store");
+        self.search.upsert(&node, embedding.clone());
         records.push(WalRecord::UpsertNode {
             node: Box::new(node),
             explicit_edges,
-            embedding: None,
+            embedding,
         });
         if let Some(old_path) = &receipt.superseded {
             let old_id = self
@@ -247,6 +297,7 @@ impl PersistentStore {
             .ok_or_else(|| StoreError::NotFound(path.to_string()))?;
         self.flush_touches()?;
         self.store.forget(path)?;
+        self.search.remove(id);
         self.append(WalFrame::new(vec![WalRecord::DeleteNode {
             id,
             timestamp: now,
@@ -279,6 +330,7 @@ impl PersistentStore {
             format_version: FORMAT_VERSION,
             saved_at: now,
             store: self.store.export_state(),
+            vectors: self.search.vector_state(),
         };
         snapshot::save(&self.config.data_dir.join(SNAPSHOT_FILE), &state)?;
         self.wal.reset()?;
@@ -345,5 +397,30 @@ fn apply_record(store: &mut MemoryStore, record: &WalRecord) {
                 store.replay_touch(*id, *count, *accessed_at, *expires_at);
             }
         }
+    }
+}
+
+/// Text handed to the embedder for a write.
+fn embedding_text(input: &WriteInput) -> String {
+    format!("{}\n{}\n{}", input.title, input.summary, input.body)
+}
+
+/// Keep the recovered vector map in sync with WAL records.
+fn apply_vector_record(vectors: &mut HashMap<NodeId, Vec<i8>>, record: &WalRecord) {
+    match record {
+        WalRecord::UpsertNode {
+            node, embedding, ..
+        } => match embedding {
+            Some(vector) => {
+                vectors.insert(node.id, vector.clone());
+            }
+            None => {
+                vectors.remove(&node.id);
+            }
+        },
+        WalRecord::DeleteNode { id, .. } => {
+            vectors.remove(id);
+        }
+        _ => {}
     }
 }

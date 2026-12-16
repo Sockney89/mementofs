@@ -18,6 +18,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use super::{FORMAT_VERSION, SNAPSHOT_MAGIC, StorageError, checksum};
+use crate::model::NodeId;
 use crate::store::StoreState;
 
 /// Fixed snapshot header length.
@@ -29,6 +30,8 @@ pub(crate) struct SnapshotState {
     pub format_version: u16,
     pub saved_at: i64,
     pub store: StoreState,
+    /// Quantized embeddings, sorted by node id.
+    pub vectors: Vec<(NodeId, Vec<i8>)>,
 }
 
 /// Write `state` to `path` atomically.
@@ -146,6 +149,7 @@ mod tests {
             format_version: FORMAT_VERSION,
             saved_at: 1_000,
             store: store.export_state(),
+            vectors: Vec::new(),
         }
     }
 
