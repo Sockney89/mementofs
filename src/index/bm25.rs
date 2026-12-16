@@ -57,7 +57,8 @@ struct DocStats {
 #[derive(Debug, Clone, Default)]
 pub struct Bm25Index {
     postings: HashMap<String, HashMap<NodeId, [u32; 4]>>,
-    docs: HashMap<NodeId, DocStats>,
+    /// Node id -> stats. A dense slot table keeps scoring lookups O(1).
+    docs: Vec<Option<DocStats>>,
     total_len: [u64; 4],
     doc_count: u64,
 }
@@ -80,7 +81,8 @@ impl Bm25Index {
 
     /// Remove a document, pruning empty postings.
     pub fn remove(&mut self, id: NodeId) {
-        let Some(doc) = self.docs.remove(&id) else {
+        let doc = self.docs.get_mut(id as usize).and_then(Option::take);
+        let Some(doc) = doc else {
             return;
         };
         for term in doc.terms {
@@ -102,12 +104,12 @@ impl Bm25Index {
 
     /// Raw BM25 score of one document for already-tokenized query terms.
     pub fn score(&self, id: NodeId, query_terms: &[String]) -> f32 {
-        let Some(doc) = self.docs.get(&id) else {
+        let Some(doc) = self.docs.get(id as usize).and_then(Option::as_ref) else {
             return 0.0;
         };
+        let avgs = self.averages();
         let n = self.doc_count as f32;
         let mut raw = 0.0;
-
         for term in query_terms {
             let Some(posting) = self.postings.get(term) else {
                 continue;
@@ -115,21 +117,80 @@ impl Bm25Index {
             let Some(tfs) = posting.get(&id) else {
                 continue;
             };
-            let df = posting.len() as f32;
-            let idf = (1.0 + (n - df + 0.5) / (df + 0.5)).ln();
+            let weights = term_weights(idf(n, posting.len() as f32));
+            raw += Self::score_document(doc, tfs, &weights, &avgs);
+        }
+        raw
+    }
 
-            for field in Field::ALL {
-                let tf = tfs[field.index()] as f32;
-                if tf == 0.0 {
+    /// Score every document containing at least one query term.
+    ///
+    /// `allowed` restricts scoring to a pre-filtered candidate set. Unlike
+    /// [`Bm25Index::score`] this never visits documents with no term overlap,
+    /// which is what keeps search proportional to posting-list size.
+    pub fn score_candidates(
+        &self,
+        query_terms: &[String],
+        allowed: Option<&HashSet<NodeId>>,
+    ) -> Vec<(NodeId, f32)> {
+        let avgs = self.averages();
+        let mut scores = vec![0f32; self.docs.len()];
+        let n = self.doc_count as f32;
+        let mask: Option<Vec<bool>> = allowed.map(|allowed| {
+            let mut mask = vec![false; self.docs.len()];
+            for id in allowed {
+                if let Some(slot) = mask.get_mut(*id as usize) {
+                    *slot = true;
+                }
+            }
+            mask
+        });
+
+        for term in query_terms {
+            let Some(posting) = self.postings.get(term) else {
+                continue;
+            };
+            let weights = term_weights(idf(n, posting.len() as f32));
+            for (id, tfs) in posting {
+                let index = *id as usize;
+                if mask
+                    .as_ref()
+                    .is_some_and(|mask| !mask.get(index).copied().unwrap_or(false))
+                {
                     continue;
                 }
-                let len = doc.lens[field.index()] as f32;
-                let avg = self.avg_len(field).max(f32::EPSILON);
-                let denominator = tf + K1 * (1.0 - B + B * len / avg);
-                raw += field.boost() * idf * (tf * (K1 + 1.0)) / denominator;
+                let Some(Some(doc)) = self.docs.get(index) else {
+                    continue;
+                };
+                scores[index] += Self::score_document(doc, tfs, &weights, &avgs);
             }
         }
 
+        scores
+            .into_iter()
+            .enumerate()
+            .filter(|(_, score)| *score > 0.0)
+            .map(|(index, score)| (index as NodeId, score))
+            .collect()
+    }
+
+    fn score_document(
+        doc: &DocStats,
+        tfs: &[u32; 4],
+        term_weights: &[f32; 4],
+        averages: &[f32; 4],
+    ) -> f32 {
+        let mut raw = 0.0;
+        for field in Field::ALL {
+            let tf = tfs[field.index()] as f32;
+            if tf == 0.0 {
+                continue;
+            }
+            let len = doc.lens[field.index()] as f32;
+            let denominator =
+                tf + K1 * (1.0 - B + B * len / averages[field.index()].max(f32::EPSILON));
+            raw += term_weights[field.index()] * tf / denominator;
+        }
         raw
     }
 
@@ -167,9 +228,32 @@ impl Bm25Index {
                 doc.terms.insert(token);
             }
         }
-        self.docs.insert(node.id, doc);
         self.doc_count += 1;
+        if self.docs.len() <= node.id as usize {
+            self.docs.resize(node.id as usize + 1, None);
+        }
+        self.docs[node.id as usize] = Some(doc);
     }
+
+    fn averages(&self) -> [f32; 4] {
+        let mut averages = [0f32; 4];
+        for field in Field::ALL {
+            averages[field.index()] = self.avg_len(field).max(f32::EPSILON);
+        }
+        averages
+    }
+}
+
+fn term_weights(idf: f32) -> [f32; 4] {
+    let mut weights = [0f32; 4];
+    for field in Field::ALL {
+        weights[field.index()] = idf * field.boost() * (K1 + 1.0);
+    }
+    weights
+}
+
+fn idf(n: f32, df: f32) -> f32 {
+    (1.0 + (n - df + 0.5) / (df + 0.5)).ln()
 }
 
 #[cfg(test)]
@@ -282,6 +366,24 @@ mod tests {
         index.remove(1);
         assert!(index.is_empty());
         assert_eq!(index.score(1, &tokenize("beta")), 0.0);
+    }
+
+    #[test]
+    fn candidate_scoring_matches_per_document_scoring() {
+        let mut index = Bm25Index::default();
+        index.upsert(&node(1, "jwt", "s", "token validation", &["a", "b"]));
+        index.upsert(&node(2, "other", "s", "jwt notes", &["a", "b"]));
+        let terms = tokenize("jwt validation");
+
+        let scores = index.score_candidates(&terms, None);
+        assert_eq!(scores.len(), 2);
+        for (id, score) in &scores {
+            assert!((index.score(*id, &terms) - score).abs() < 1e-6);
+        }
+
+        let allowed: HashSet<NodeId> = [1].into_iter().collect();
+        let filtered = index.score_candidates(&terms, Some(&allowed));
+        assert!(filtered.iter().all(|(id, _)| *id == 1));
     }
 
     #[test]

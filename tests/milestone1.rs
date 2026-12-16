@@ -1,7 +1,6 @@
 //! Milestone 1 acceptance tests: the public surface working end to end.
 
 use mementofs::contract::WriteInput;
-use mementofs::index::registry::overview;
 use mementofs::model::{EdgeRelation, TtlTier};
 use mementofs::store::{MemoryStore, ReadOutcome, StoreError, WriteError};
 
@@ -69,7 +68,7 @@ fn cross_project_memory_round_trip() {
     assert!(rendered.contains("- IN  [relates_to] <- `/projects/service-b/auth/token-verifier`"));
 
     // Layer 1 sees both projects without reading any body.
-    let view = overview(&store, None, 30, NOW);
+    let view = store.overview(None, 30, NOW);
     assert_eq!(view.total_nodes, 2);
     assert_eq!(view.directories.len(), 1);
     assert_eq!(view.directories[0].path, "/projects");
@@ -103,7 +102,7 @@ fn superseding_an_outdated_decision() {
     );
 
     // Old node is hidden from the overview but readable with a banner.
-    let view = overview(&store, None, 30, NOW);
+    let view = store.overview(None, 30, NOW);
     assert_eq!(view.total_nodes, 1);
     let outcomes = store.read(&["/projects/demo/auth/old-design".to_string()], NOW);
     let ReadOutcome::Found { rendered, .. } = &outcomes[0] else {
@@ -215,7 +214,7 @@ fn forgetting_scratchpad_memory_cleans_the_registry() {
 
     store.forget("/projects/demo/debug/scratch").unwrap();
     assert_eq!(store.len(), 1);
-    let view = overview(&store, Some("/projects/demo"), 30, NOW);
+    let view = store.overview(Some("/projects/demo"), 30, NOW);
     assert_eq!(view.total_nodes, 1);
     assert_eq!(view.directories.len(), 1);
     assert_eq!(view.directories[0].path, "/projects/demo/design");

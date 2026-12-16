@@ -5,7 +5,8 @@
 //! 2. BM25 + optional cosine scoring combined with effective importance,
 //! 3. projection to node headers (never bodies).
 
-use std::collections::HashSet;
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -155,16 +156,7 @@ impl SearchEngine {
         now: i64,
     ) -> Result<Vec<SearchHit>, SearchError> {
         let limit = query.effective_limit();
-        let candidates = candidates(store, query, now);
-        if candidates.is_empty() {
-            return Ok(Vec::new());
-        }
-
         let query_tokens = query.query.as_deref().map(tokenize).unwrap_or_default();
-        let has_text_query = query
-            .query
-            .as_deref()
-            .is_some_and(|text| !text.trim().is_empty());
         let semantic_query: Option<Vec<i8>> = match (&self.embedder, query.query.as_deref()) {
             (Some(embedder), Some(text)) if !text.trim().is_empty() => {
                 Some(quantize(&embedder.embed(text)?))
@@ -172,65 +164,153 @@ impl SearchEngine {
             _ => None,
         };
         let semantic_active = semantic_query.is_some();
+        let scoped =
+            !query.tags_all.is_empty() || !query.tags_any.is_empty() || query.path_prefix.is_some();
 
-        let mut hits = Vec::with_capacity(candidates.len());
-        for id in candidates {
-            let Some(node) = store.node_by_id(id) else {
-                continue;
-            };
-
-            let lexical = Bm25Index::normalize(self.bm25.score(id, &query_tokens));
-            let semantic = if semantic_active {
-                Some(
-                    semantic_query
-                        .as_ref()
-                        .and_then(|query_vector| self.vectors.similarity(id, query_vector))
-                        .unwrap_or(0.0),
-                )
+        // With no scope filters and no semantic scoring, the postings alone
+        // identify every document worth ranking; skip the O(N) candidate scan.
+        let candidates: Option<Vec<NodeId>> =
+            if semantic_active || query_tokens.is_empty() || scoped {
+                Some(candidates(store, query, now))
             } else {
                 None
             };
-
-            // A text query should not surface nodes that match neither
-            // lexically nor semantically; they would rank on importance alone.
-            if has_text_query && lexical == 0.0 && semantic.unwrap_or(0.0) == 0.0 {
-                continue;
-            }
-
-            let importance = node.effective_importance(now);
-            let total = match semantic {
-                Some(semantic) => 0.45 * semantic + 0.35 * lexical + 0.20 * importance,
-                None if query_tokens.is_empty() => importance,
-                None => 0.75 * lexical + 0.25 * importance,
-            };
-
-            hits.push(SearchHit {
-                path: node.path.clone(),
-                title: node.title.clone(),
-                summary: node.summary.clone(),
-                tags: node.tags.clone(),
-                ttl_tier: node.ttl_tier,
-                effective_importance: importance,
-                updated_at: node.updated_at,
-                ttl_remaining_secs: node.ttl_remaining(now),
-                edge_count: store.edge_count(id),
-                score: SearchScore {
-                    total,
-                    lexical,
-                    semantic,
-                    importance,
-                },
-            });
+        if candidates.as_ref().is_some_and(Vec::is_empty) {
+            return Ok(Vec::new());
         }
 
-        hits.sort_by(|a, b| {
-            b.score
-                .total
-                .total_cmp(&a.score.total)
-                .then_with(|| a.path.cmp(&b.path))
-        });
-        hits.truncate(limit);
-        Ok(hits)
+        let allowed: Option<HashSet<NodeId>> =
+            candidates.as_ref().map(|ids| ids.iter().copied().collect());
+        let lexical_scores = self.bm25.score_candidates(&query_tokens, allowed.as_ref());
+
+        let mut heap: BinaryHeap<RankedHit> = BinaryHeap::new();
+
+        match &candidates {
+            None => {
+                for (id, raw) in &lexical_scores {
+                    let Some(node) = store.node_by_id(*id) else {
+                        continue;
+                    };
+                    if !matches(node, query, None, now) {
+                        continue;
+                    }
+                    let lexical = Bm25Index::normalize(*raw);
+                    let importance = node.effective_importance(now);
+                    let total = 0.75 * lexical + 0.25 * importance;
+                    keep_top_k(
+                        &mut heap,
+                        build_hit(node, store, now, lexical, None, importance, total),
+                        limit,
+                    );
+                }
+            }
+            Some(ids) => {
+                let lexical_scores: HashMap<NodeId, f32> = lexical_scores.into_iter().collect();
+                for id in ids {
+                    let Some(node) = store.node_by_id(*id) else {
+                        continue;
+                    };
+                    let lexical =
+                        Bm25Index::normalize(lexical_scores.get(id).copied().unwrap_or(0.0));
+                    let semantic = if semantic_active {
+                        Some(
+                            semantic_query
+                                .as_ref()
+                                .and_then(|query_vector| self.vectors.similarity(*id, query_vector))
+                                .unwrap_or(0.0),
+                        )
+                    } else {
+                        None
+                    };
+                    let has_query = !query_tokens.is_empty() || semantic_active;
+                    if has_query && lexical == 0.0 && semantic.unwrap_or(0.0) == 0.0 {
+                        continue;
+                    }
+
+                    let importance = node.effective_importance(now);
+                    let total = match semantic {
+                        Some(semantic) => 0.45 * semantic + 0.35 * lexical + 0.20 * importance,
+                        None if query_tokens.is_empty() => importance,
+                        None => 0.75 * lexical + 0.25 * importance,
+                    };
+                    keep_top_k(
+                        &mut heap,
+                        build_hit(node, store, now, lexical, semantic, importance, total),
+                        limit,
+                    );
+                }
+            }
+        }
+
+        Ok(heap
+            .into_sorted_vec()
+            .into_iter()
+            .map(|ranked| ranked.0)
+            .collect())
+    }
+}
+
+/// Reverse-quality ordering: the max-heap keeps the *worst* hit on top, so the
+/// bounded heap can evict it in O(log K).
+struct RankedHit(SearchHit);
+
+impl Ord for RankedHit {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other
+            .0
+            .score
+            .total
+            .total_cmp(&self.0.score.total)
+            .then_with(|| self.0.path.cmp(&other.0.path))
+    }
+}
+
+impl PartialOrd for RankedHit {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for RankedHit {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for RankedHit {}
+
+fn keep_top_k(heap: &mut BinaryHeap<RankedHit>, hit: SearchHit, limit: usize) {
+    heap.push(RankedHit(hit));
+    if heap.len() > limit {
+        heap.pop();
+    }
+}
+
+fn build_hit(
+    node: &MemoryNode,
+    store: &MemoryStore,
+    now: i64,
+    lexical: f32,
+    semantic: Option<f32>,
+    importance: f32,
+    total: f32,
+) -> SearchHit {
+    SearchHit {
+        path: node.path.clone(),
+        title: node.title.clone(),
+        summary: node.summary.clone(),
+        tags: node.tags.clone(),
+        ttl_tier: node.ttl_tier,
+        effective_importance: importance,
+        updated_at: node.updated_at,
+        ttl_remaining_secs: node.ttl_remaining(now),
+        edge_count: store.edge_count(node.id),
+        score: SearchScore {
+            total,
+            lexical,
+            semantic,
+            importance,
+        },
     }
 }
 

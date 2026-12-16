@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 
 use crate::contract::{ContractError, WriteInput, extract_wikilinks, validate};
+use crate::index::registry::{Overview, RegistryIndex};
 use crate::model::{EdgeRelation, MemoryNode, NodeId, SECS_PER_DAY};
 
 /// Where an edge came from, so a body rewrite only removes wikilink edges.
@@ -133,6 +134,8 @@ pub struct MemoryStore {
     /// Forward links waiting for their target path to be created.
     unresolved: HashMap<String, SmallVec<[PendingLink; 4]>>,
     next_id: NodeId,
+    /// Derived Layer 1 index, kept in sync with every mutation.
+    registry: RegistryIndex,
 }
 
 impl MemoryStore {
@@ -309,6 +312,15 @@ impl MemoryStore {
             superseded = Some(old_path.clone());
         }
 
+        if let Some(old_path) = &superseded {
+            if let Some(old_id) = self.paths.get(old_path).copied() {
+                self.registry.remove(old_id);
+            }
+        }
+        if let Some(node) = self.nodes.get(&node_id).cloned() {
+            self.registry.upsert(&node);
+        }
+
         Ok(WriteReceipt {
             node_id,
             path: validated.path,
@@ -373,6 +385,7 @@ impl MemoryStore {
 
     fn remove_node_by_id(&mut self, id: NodeId) -> Option<MemoryNode> {
         self.paths.retain(|_, mapped| *mapped != id);
+        self.registry.remove(id);
 
         for edge in self.outbound.remove(&id).unwrap_or_default() {
             if let Some(backlinks) = self.inbound.get_mut(&edge.target) {
@@ -436,7 +449,6 @@ impl MemoryStore {
     // ------------------------------------------------------------------
     // Persistence support (used by the storage layer for replay)
     // ------------------------------------------------------------------
-
     /// Export authoritative state. Derived indexes are rebuilt on import.
     pub(crate) fn export_state(&self) -> StoreState {
         let mut nodes: Vec<MemoryNode> = self.nodes.values().cloned().collect();
@@ -534,6 +546,10 @@ impl MemoryStore {
                     origin: pending.origin,
                 });
         }
+
+        let mut registry = RegistryIndex::default();
+        registry.rebuild(store.nodes.values());
+        store.registry = registry;
         store
     }
 
@@ -616,6 +632,10 @@ impl MemoryStore {
                     }),
             }
         }
+
+        if let Some(node) = self.nodes.get(&id).cloned() {
+            self.registry.upsert(&node);
+        }
     }
 
     /// Apply a recorded deletion, including its cascading edge cleanup.
@@ -671,6 +691,7 @@ impl MemoryStore {
             if let Some(old) = self.nodes.get_mut(&old_id) {
                 old.superseded_by = Some(new_id);
             }
+            self.registry.remove(old_id);
         }
     }
 
@@ -687,6 +708,7 @@ impl MemoryStore {
             node.last_accessed_at = accessed_at;
             node.expires_at = expires_at;
         }
+        self.registry.touch(id, expires_at);
     }
 
     /// Remove nodes whose TTL expired more than `grace_secs` ago.
@@ -734,6 +756,11 @@ impl MemoryStore {
         ids.len()
     }
 
+    /// Layer 1 overview for a prefix, evicting lazily expired nodes.
+    pub fn overview(&mut self, prefix: Option<&str>, max_tags: usize, now: i64) -> Overview {
+        self.registry.overview(prefix, max_tags, now)
+    }
+
     // ------------------------------------------------------------------
     // Read-only accessors
     // ------------------------------------------------------------------
@@ -762,6 +789,40 @@ impl MemoryStore {
     /// Number of graph edges touching a node (outbound + inbound).
     pub fn edge_count(&self, id: NodeId) -> usize {
         self.outbound.get(&id).map_or(0, Vec::len) + self.inbound.get(&id).map_or(0, SmallVec::len)
+    }
+
+    /// Rough in-memory footprint of the graph and its derived indexes.
+    ///
+    /// Approximate by design: it sums known struct and allocation sizes, not
+    /// allocator or hash-table overhead. Useful for scale comparisons.
+    pub fn approximate_memory_bytes(&self) -> usize {
+        let mut total = 0;
+        for node in self.nodes.values() {
+            total += std::mem::size_of::<MemoryNode>();
+            total += node.path.capacity()
+                + node.title.capacity()
+                + node.summary.capacity()
+                + node.body.capacity();
+            total += node.tags.capacity() * std::mem::size_of::<String>();
+            total += node.tags.iter().map(String::capacity).sum::<usize>();
+        }
+        for path in self.paths.keys() {
+            total += path.capacity() + std::mem::size_of::<(String, NodeId)>() + 24;
+        }
+        for edges in self.outbound.values() {
+            total += edges.capacity() * std::mem::size_of::<TrackedEdge>();
+        }
+        for backlinks in self.inbound.values() {
+            total += backlinks.capacity() * std::mem::size_of::<Backlink>();
+        }
+        for (path, pending) in &self.unresolved {
+            total += path.capacity() + pending.capacity() * std::mem::size_of::<PendingLink>();
+        }
+        for (tag, bitmap) in &self.tags {
+            total += tag.capacity() + bitmap.serialized_size();
+        }
+        total += self.registry.approximate_memory_bytes();
+        total
     }
 
     pub fn paths(&self) -> impl Iterator<Item = (&str, NodeId)> {
@@ -799,16 +860,20 @@ impl MemoryStore {
     // ------------------------------------------------------------------
 
     fn touch(&mut self, id: NodeId, now: i64) {
-        let Some(node) = self.nodes.get_mut(&id) else {
-            return;
+        let expires = {
+            let Some(node) = self.nodes.get_mut(&id) else {
+                return;
+            };
+            node.access_count = node.access_count.saturating_add(1);
+            node.last_accessed_at = now;
+            if let (Some(expires), Some(base)) = (node.expires_at, node.ttl_tier.base_ttl_secs()) {
+                // Sliding TTL: extend by 25% of the base lifetime, never beyond
+                // one full base lifetime from now.
+                node.expires_at = Some((expires + base / 4).min(now.saturating_add(base)));
+            }
+            node.expires_at
         };
-        node.access_count = node.access_count.saturating_add(1);
-        node.last_accessed_at = now;
-        if let (Some(expires), Some(base)) = (node.expires_at, node.ttl_tier.base_ttl_secs()) {
-            // Sliding TTL: extend by 25% of the base lifetime, never beyond
-            // one full base lifetime from now.
-            node.expires_at = Some((expires + base / 4).min(now.saturating_add(base)));
-        }
+        self.registry.touch(id, expires);
     }
 
     fn add_edge(

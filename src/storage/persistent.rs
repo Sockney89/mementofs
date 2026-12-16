@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use crate::contract::{WriteInput, validate};
+use crate::index::registry::Overview;
 use crate::index::search::{SearchEngine, SearchError, SearchHit, SearchQuery};
 use crate::index::vector::{EmbedError, Embedder};
 use crate::model::{EdgeRelation, NodeId};
@@ -230,6 +231,11 @@ impl PersistentStore {
     /// Hybrid search over the durable store.
     pub fn search(&self, query: &SearchQuery, now: i64) -> Result<Vec<SearchHit>, SearchError> {
         self.search.search(&self.store, query, now)
+    }
+
+    /// Layer 1 overview with lazy expiry eviction.
+    pub fn overview(&mut self, prefix: Option<&str>, max_tags: usize, now: i64) -> Overview {
+        self.store.overview(prefix, max_tags, now)
     }
 
     /// Purge expired nodes in memory; the next snapshot makes it durable.

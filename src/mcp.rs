@@ -13,7 +13,6 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::contract::WriteInput;
-use crate::index::registry;
 use crate::index::search::SearchQuery;
 use crate::model::{EdgeRelation, TtlTier};
 use crate::storage::{PersistentError, PersistentStore};
@@ -142,9 +141,8 @@ fn call_tool(
                 max_tags: Option<usize>,
             }
             let args: Args = parse_arguments(arguments)?;
-            let guard = store.lock();
-            let overview = registry::overview(
-                guard.store(),
+            let mut guard = store.lock();
+            let overview = guard.overview(
                 args.path_prefix.as_deref(),
                 args.max_tags.unwrap_or(30),
                 now,

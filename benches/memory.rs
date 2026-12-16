@@ -8,7 +8,6 @@ use std::hint::black_box;
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 
 use mementofs::contract::WriteInput;
-use mementofs::index::registry::overview;
 use mementofs::index::search::{SearchEngine, SearchQuery};
 use mementofs::index::vector::{Embedder, MockEmbedder, quantize};
 use mementofs::model::TtlTier;
@@ -67,10 +66,10 @@ fn store_benches(c: &mut Criterion) {
         b.iter(|| black_box(store.read(&paths, NOW)));
     });
 
-    for size in [1_000, 5_000] {
-        let store = populated(size);
-        group.bench_with_input(BenchmarkId::new("overview", size), &store, |b, store| {
-            b.iter(|| black_box(overview(store, None, 30, NOW)))
+    for size in [1_000, 5_000, 100_000] {
+        let mut store = populated(size);
+        group.bench_function(BenchmarkId::new("overview", size), |b| {
+            b.iter(|| black_box(store.overview(None, 30, NOW)))
         });
     }
 
@@ -81,7 +80,7 @@ fn search_benches(c: &mut Criterion) {
     let mut group = c.benchmark_group("search");
     let query = SearchQuery::new("jwt token validation");
 
-    for size in [1_000, 5_000] {
+    for size in [1_000, 5_000, 100_000] {
         let store = populated(size);
         let mut engine = SearchEngine::new(None);
         engine.rebuild(&store, Vec::new());
