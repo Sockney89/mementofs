@@ -12,9 +12,10 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
-use crate::contract::WriteInput;
+use crate::contract::{WriteInput, extract_wikilinks};
 use crate::index::search::SearchQuery;
 use crate::model::{EdgeRelation, TtlTier};
+use crate::scope::Scope;
 use crate::storage::{PersistentError, PersistentStore};
 use crate::store::{ReadOutcome, WriteError};
 
@@ -36,10 +37,12 @@ const INSTRUCTIONS: &str = "MementoFS is a shared cross-project memory. \
 Call memento_overview or memento_search before re-reading repositories, follow scent links \
 with memento_read, and record durable decisions with memento_write.";
 
-/// Per-connection MCP session state (legacy era only).
+/// Per-connection MCP session state.
 #[derive(Debug, Default)]
 pub struct Session {
     pub initialized: bool,
+    /// Optional containment prefix for this connection.
+    pub scope: Option<Scope>,
 }
 
 /// Handle one JSON-RPC message. Returns the reply, or `None` for notifications.
@@ -83,7 +86,9 @@ pub fn handle_message(
                     "cacheScope": CACHE_SCOPE
                 })),
             ),
-            "tools/call" => call_tool_message(store, id, &params, now, true),
+            "tools/call" => {
+                call_tool_message(store, id, &params, now, true, session.scope.as_ref())
+            }
             _ => error_reply(id, -32601, "Method not found"),
         });
     }
@@ -105,7 +110,14 @@ pub fn handle_message(
             if !session.initialized {
                 return Some(error_reply(id, -32002, "Server not initialized"));
             }
-            Some(call_tool_message(store, id, &params, now, false))
+            Some(call_tool_message(
+                store,
+                id,
+                &params,
+                now,
+                false,
+                session.scope.as_ref(),
+            ))
         }
         _ => Some(error_reply(id, -32601, "Method not found")),
     }
@@ -174,6 +186,7 @@ fn call_tool_message(
     params: &Value,
     now: i64,
     modern: bool,
+    scope: Option<&Scope>,
 ) -> Value {
     let Some(name) = params.get("name").and_then(Value::as_str) else {
         return error_reply(id, -32602, "Invalid params: missing tool name");
@@ -185,7 +198,7 @@ fn call_tool_message(
 
     let finish = |result: Value| if modern { complete(result) } else { result };
 
-    match call_tool(store, name, &arguments, now) {
+    match call_tool(store, name, &arguments, now, scope) {
         Ok(text) => reply(
             id,
             finish(json!({ "content": [{ "type": "text", "text": text }] })),
@@ -213,6 +226,7 @@ fn call_tool(
     name: &str,
     arguments: &Value,
     now: i64,
+    scope: Option<&Scope>,
 ) -> Result<String, ToolFailure> {
     match name {
         "memento_overview" => {
@@ -223,16 +237,14 @@ fn call_tool(
                 max_tags: Option<usize>,
             }
             let args: Args = parse_arguments(arguments)?;
+            let prefix = resolve_prefix(scope, args.path_prefix.as_deref())?;
             let mut guard = store.lock();
-            let overview = guard.overview(
-                args.path_prefix.as_deref(),
-                args.max_tags.unwrap_or(30),
-                now,
-            );
+            let overview = guard.overview(prefix.as_deref(), args.max_tags.unwrap_or(30), now);
             Ok(to_json(&overview))
         }
         "memento_search" => {
-            let query: SearchQuery = parse_arguments(arguments)?;
+            let mut query: SearchQuery = parse_arguments(arguments)?;
+            query.path_prefix = resolve_prefix(scope, query.path_prefix.as_deref())?;
             let guard = store.lock();
             let hits = guard.search(&query, now).map_err(|error| {
                 ToolFailure::Tool(
@@ -253,12 +265,16 @@ fn call_tool(
                     "paths must contain between 1 and 5 entries".to_string(),
                 ));
             }
+            let path_refs: Vec<&str> = args.paths.iter().map(String::as_str).collect();
+            require_paths(scope, &path_refs)?;
             let mut guard = store.lock();
-            let outcomes = guard.read(&args.paths, now).map_err(|error| {
-                ToolFailure::Tool(
-                    json!({ "code": "ERR_READ", "message": error.to_string() }).to_string(),
-                )
-            })?;
+            let outcomes = guard
+                .read_scoped(&args.paths, now, scope)
+                .map_err(|error| {
+                    ToolFailure::Tool(
+                        json!({ "code": "ERR_READ", "message": error.to_string() }).to_string(),
+                    )
+                })?;
             Ok(outcomes
                 .iter()
                 .map(render_read_outcome)
@@ -302,6 +318,20 @@ fn call_tool(
                     .collect(),
                 supersedes_path: args.supersedes_path,
             };
+            {
+                let mut paths = vec![input.path.as_str()];
+                if let Some(supersedes) = &input.supersedes_path {
+                    paths.push(supersedes);
+                }
+                for (target, _) in &input.links {
+                    paths.push(target);
+                }
+                let (wikilinks, _) = extract_wikilinks(&input.body);
+                for link in &wikilinks {
+                    paths.push(link);
+                }
+                require_paths(scope, &paths)?;
+            }
             let mut guard = store.lock();
             match guard.write(input, now) {
                 Ok(receipt) => Ok(to_json(&receipt)),
@@ -324,6 +354,7 @@ fn call_tool(
                 remove: bool,
             }
             let args: Args = parse_arguments(arguments)?;
+            require_paths(scope, &[&args.source_path, &args.target_path])?;
             let mut guard = store.lock();
             let changed = guard
                 .link(
@@ -348,6 +379,7 @@ fn call_tool(
                 reason: Option<String>,
             }
             let args: Args = parse_arguments(arguments)?;
+            require_paths(scope, &[&args.path])?;
             let mut guard = store.lock();
             guard.forget(&args.path, now).map_err(|error| {
                 ToolFailure::Tool(
@@ -357,6 +389,51 @@ fn call_tool(
             Ok(json!({ "forgotten": args.path, "reason": args.reason }).to_string())
         }
         other => Err(ToolFailure::Params(format!("unknown tool `{other}`"))),
+    }
+}
+
+fn out_of_scope(scope: &Scope, paths: &[&str]) -> ToolFailure {
+    let offending: Vec<&str> = paths
+        .iter()
+        .copied()
+        .filter(|path| !scope.contains(path))
+        .collect();
+    ToolFailure::Tool(
+        json!({
+            "code": "ERR_OUT_OF_SCOPE",
+            "message": "path is outside the session scope",
+            "scope": scope.as_str(),
+            "paths": offending,
+        })
+        .to_string(),
+    )
+}
+
+fn require_paths(scope: Option<&Scope>, paths: &[&str]) -> Result<(), ToolFailure> {
+    match scope {
+        Some(scope) if paths.iter().any(|path| !scope.contains(path)) => {
+            Err(out_of_scope(scope, paths))
+        }
+        _ => Ok(()),
+    }
+}
+
+fn resolve_prefix(
+    scope: Option<&Scope>,
+    requested: Option<&str>,
+) -> Result<Option<String>, ToolFailure> {
+    match scope {
+        Some(scope) => scope.resolve_prefix(requested).map(Some).map_err(|error| {
+            ToolFailure::Tool(
+                json!({
+                    "code": "ERR_OUT_OF_SCOPE",
+                    "message": error.to_string(),
+                    "scope": scope.as_str(),
+                })
+                .to_string(),
+            )
+        }),
+        None => Ok(requested.map(str::to_string)),
     }
 }
 
@@ -522,6 +599,107 @@ mod tests {
             1_000,
         )
         .unwrap()
+    }
+
+    fn scoped_session(prefix: &str) -> Session {
+        Session {
+            initialized: true,
+            scope: Some(crate::scope::Scope::parse(prefix).unwrap()),
+        }
+    }
+
+    fn note(path: &str) -> Value {
+        json!({
+            "path": path,
+            "title": "Shared note",
+            "summary": "A sufficiently long one-line summary.",
+            "body": "Shared body.",
+            "tags": ["demo", "scope"],
+            "ttl_tier": "sprint"
+        })
+    }
+
+    #[test]
+    fn scope_contains_every_tool() {
+        let (store, _dir) = test_store();
+        let mut unscoped = Session {
+            initialized: true,
+            scope: None,
+        };
+        call(
+            &mut unscoped,
+            &store,
+            "memento_write",
+            note("/projects/other/x"),
+        );
+
+        let mut scoped = scoped_session("/projects/allowed");
+        let allowed = call(
+            &mut scoped,
+            &store,
+            "memento_write",
+            note("/projects/allowed/a"),
+        );
+        assert!(allowed["result"]["isError"].is_null(), "{allowed}");
+
+        for (tool, arguments) in [
+            ("memento_write", note("/projects/other/y")),
+            ("memento_read", json!({ "paths": ["/projects/other/x"] })),
+            (
+                "memento_link",
+                json!({ "source_path": "/projects/allowed/a", "target_path": "/projects/other/x", "relation": "calls" }),
+            ),
+            ("memento_forget", json!({ "path": "/projects/other/x" })),
+            (
+                "memento_overview",
+                json!({ "path_prefix": "/projects/other" }),
+            ),
+        ] {
+            let denied = call(&mut scoped, &store, tool, arguments);
+            assert_eq!(denied["result"]["isError"], true, "{tool}: {denied}");
+            let text = denied["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(text.contains("ERR_OUT_OF_SCOPE"), "{tool}: {text}");
+        }
+
+        // Search without a prefix defaults to the scope.
+        let found = call(
+            &mut scoped,
+            &store,
+            "memento_search",
+            json!({ "query": "shared" }),
+        );
+        let hits: Value =
+            serde_json::from_str(found["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(hits.as_array().unwrap().len(), 1);
+        assert_eq!(hits[0]["path"], "/projects/allowed/a");
+    }
+
+    #[test]
+    fn scope_rejects_cross_scope_links_and_supersedes() {
+        let (store, _dir) = test_store();
+        let mut scoped = scoped_session("/projects/allowed");
+
+        let mut body_link = note("/projects/allowed/body");
+        body_link["body"] = json!("See [[/projects/other/target]].");
+        let denied = call(&mut scoped, &store, "memento_write", body_link);
+        assert_eq!(denied["result"]["isError"], true);
+        assert!(
+            denied["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("ERR_OUT_OF_SCOPE")
+        );
+
+        let mut explicit = note("/projects/allowed/explicit");
+        explicit["links"] =
+            json!([{ "target_path": "/projects/other/target", "relation": "calls" }]);
+        let denied = call(&mut scoped, &store, "memento_write", explicit);
+        assert_eq!(denied["result"]["isError"], true);
+
+        let mut supersede = note("/projects/allowed/supersede");
+        supersede["supersedes_path"] = json!("/projects/other/target");
+        let denied = call(&mut scoped, &store, "memento_write", supersede);
+        assert_eq!(denied["result"]["isError"], true);
     }
 
     #[test]
