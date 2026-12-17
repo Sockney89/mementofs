@@ -135,6 +135,7 @@ impl Bm25Index {
     ) -> Vec<(NodeId, f32)> {
         let avgs = self.averages();
         let mut scores = vec![0f32; self.docs.len()];
+        let mut touched: Vec<NodeId> = Vec::new();
         let n = self.doc_count as f32;
         let mask: Option<Vec<bool>> = allowed.map(|allowed| {
             let mut mask = vec![false; self.docs.len()];
@@ -162,15 +163,17 @@ impl Bm25Index {
                 let Some(Some(doc)) = self.docs.get(index) else {
                     continue;
                 };
+                if scores[index] == 0.0 {
+                    touched.push(*id);
+                }
                 scores[index] += Self::score_document(doc, tfs, &weights, &avgs);
             }
         }
 
-        scores
+        touched
             .into_iter()
-            .enumerate()
+            .map(|id| (id, scores[id as usize]))
             .filter(|(_, score)| *score > 0.0)
-            .map(|(index, score)| (index as NodeId, score))
             .collect()
     }
 
