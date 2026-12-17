@@ -218,11 +218,15 @@ pub async fn stop(data_dir: &Path) -> Result<(), BoxError> {
 pub async fn status(data_dir: &Path) -> Value {
     let endpoint = Endpoint::for_data_dir(data_dir);
     let discovery = read_discovery(data_dir);
-    let stats =
-        match tokio::time::timeout(Duration::from_millis(250), request_stats(&endpoint)).await {
-            Ok(Ok(stats)) => Some(stats),
-            _ => None,
-        };
+    let stats = match tokio::time::timeout(
+        Duration::from_millis(250),
+        request_stats(&endpoint, None),
+    )
+    .await
+    {
+        Ok(Ok(stats)) => Some(stats),
+        _ => None,
+    };
     let uptime_secs = discovery
         .as_ref()
         .map(|discovery| crate::unix_now().saturating_sub(discovery.started_at));
@@ -245,6 +249,42 @@ pub async fn status(data_dir: &Path) -> Value {
     })
 }
 
+/// Namespace statistics: live when the daemon answers, offline otherwise.
+pub async fn stats(data_dir: &Path, prefix: Option<&str>) -> Value {
+    let endpoint = Endpoint::for_data_dir(data_dir);
+    let mut value =
+        match tokio::time::timeout(Duration::from_millis(250), request_stats(&endpoint, prefix))
+            .await
+        {
+            Ok(Ok(stats)) => stats,
+            _ => offline_stats(data_dir, prefix),
+        };
+    value["data_dir"] = json!(data_dir.display().to_string());
+    value["snapshot_bytes"] = json!(
+        std::fs::metadata(data_dir.join(SNAPSHOT_FILE))
+            .map(|metadata| metadata.len())
+            .unwrap_or(0)
+    );
+    value["data_dir_bytes"] = json!(directory_bytes(data_dir));
+    value
+}
+
+fn offline_stats(data_dir: &Path, prefix: Option<&str>) -> Value {
+    let now = crate::unix_now();
+    match crate::storage::persistent::recover_in_memory(data_dir) {
+        Ok(recovered) => json!({
+            "running": false,
+            "pid": null,
+            "version": env!("CARGO_PKG_VERSION"),
+            "poisoned": false,
+            "wal_bytes": recovered.replay.file_len,
+            "nodes": recovered.store.len(),
+            "namespace": recovered.store.stats(prefix, now),
+        }),
+        Err(error) => json!({ "running": false, "error": error.to_string() }),
+    }
+}
+
 fn directory_bytes(data_dir: &Path) -> u64 {
     std::fs::read_dir(data_dir)
         .map(|entries| {
@@ -258,9 +298,14 @@ fn directory_bytes(data_dir: &Path) -> u64 {
         .unwrap_or(0)
 }
 
-async fn request_stats(endpoint: &Endpoint) -> io::Result<Value> {
+async fn request_stats(endpoint: &Endpoint, prefix: Option<&str>) -> io::Result<Value> {
     let mut stream = ipc::connect(endpoint).await?;
-    let request = json!({ "jsonrpc": "2.0", "id": 1, "method": "mementofs/stats" });
+    let request = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "mementofs/stats",
+        "params": { "path_prefix": prefix }
+    });
     ipc::write_message(&mut stream, &request.to_string()).await?;
     let mut reader = BufReader::new(stream);
     let line = ipc::read_message(&mut reader)
@@ -347,8 +392,13 @@ where
                 }
                 "mementofs/stats" => {
                     let id = message.get("id").cloned().unwrap_or(Value::Null);
+                    let prefix = message
+                        .get("params")
+                        .and_then(|params| params.get("path_prefix"))
+                        .and_then(Value::as_str);
                     let reply = {
                         let store = shared.lock();
+                        let namespace = store.store().stats(prefix, crate::unix_now());
                         json!({
                             "jsonrpc": "2.0",
                             "id": id,
@@ -357,6 +407,7 @@ where
                                 "pid": std::process::id(),
                                 "version": env!("CARGO_PKG_VERSION"),
                                 "nodes": store.store().len(),
+                                "namespace": namespace,
                                 "wal_bytes": store.wal_bytes(),
                                 "poisoned": store.is_poisoned(),
                             }
