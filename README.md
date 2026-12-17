@@ -4,9 +4,11 @@ Local-only, in-memory semantic graph filesystem for AI coding agents, exposed ov
 
 MementoFS gives coding agents shared, cross-project long-term memory: atomic notes addressed by virtual POSIX-like paths, discovered through a compact registry and searched by header, without reading whole repositories into context.
 
+> **v0.6.0 is the first tagged release.** Prebuilt binaries for Windows, Linux and macOS are attached to [GitHub Releases](https://github.com/Sockney89/mementofs/releases). The core loop has been verified end to end in OpenCode across two independent project sessions -- see [`docs/dogfood.md`](docs/dogfood.md).
+
 ## Status
 
-Early development. **Milestone 4 of 4** of the initial roadmap is implemented, plus the **0.2 hardening** and **0.3 reliability/data-protection** passes:
+Early development, but the initial roadmap is complete. **v0.6.0** covers milestones 1-4 of the specification plus the hardening, data-protection, scale and integration passes:
 
 - the domain model (`MemoryNode`, `TtlTier`, `EdgeRelation`)
 - strict write-time contract validation with structured error codes
@@ -24,38 +26,59 @@ Early development. **Milestone 4 of 4** of the initial roadmap is implemented, p
 
 The API and on-disk formats may still change before 1.0.
 
-## Install and use
+## Install
 
-Prebuilt archives for Windows x86_64, Linux x86_64 and macOS (ARM and Intel) are attached to
-tagged GitHub releases. From source:
+### Prebuilt binaries
+
+Download the archive for your platform from
+[GitHub Releases](https://github.com/Sockney89/mementofs/releases) -- Windows x86_64,
+Linux x86_64, macOS ARM or macOS Intel -- unpack it, and put `mementofs` on your `PATH`.
+Each release also publishes `SHA256SUMS`.
+
+### From source
 
 ```sh
 cargo install --path .
 ```
 
+## Quick start
+
 ```sh
-mementofs daemon              # start the shared daemon (foreground)
-mementofs daemon --stop       # snapshot and stop it
-mementofs mcp                 # MCP over stdio; auto-starts the daemon if needed
-mementofs mcp --standalone    # single-process MCP server, no daemon
-mementofs call memento_search '{"query":"jwt"}'
-mementofs search jwt --tags-all auth
-mementofs write --path /projects/demo/a --title Demo --summary "A long enough summary." --body body --tags demo,auth --ttl-tier sprint
-mementofs read /projects/demo/a
-mementofs call memento_write --arg path=/projects/demo/a --arg title=Demo --arg summary="A long enough summary." --arg body=body --arg 'tags=["demo","x"]' --arg ttl_tier=sprint
-mementofs tools --json
-mementofs init                          # OpenCode + AGENTS.md snippets
-mementofs completions powershell
-mementofs service install --dry-run     # per-user service artifact
-mementofs service restart
-mementofs logs --lines 50
-mementofs status --json
-mementofs doctor --json
+mementofs status                 # is the daemon running?
+mementofs write --path /projects/demo/first --title "First memory" \
+  --summary "A first note from the quick start." --body "Hello MementoFS." \
+  --tags demo,first --ttl-tier sprint
+mementofs search first
+mementofs read /projects/demo/first
 ```
 
-The data directory is `--data-dir <DIR>` or `MEMENTOFS_DATA_DIR`, defaulting to the platform local data directory (`%LOCALAPPDATA%\mementofs` on Windows, `~/.local/share/mementofs` on Linux).
+For an always-on daemon:
 
-`mementofs call` is the no-MCP-registration interface: any agent with a shell can use the memory. `mementofs mcp` gives MCP clients the same six tools over stdio.
+```sh
+mementofs service install         # per-user systemd unit / launchd agent / logon task
+mementofs service status
+mementofs logs --lines 50
+```
+
+The data directory is `--data-dir <DIR>` or `MEMENTOFS_DATA_DIR`, defaulting to the platform
+local data directory (`%LOCALAPPDATA%\mementofs` on Windows, `~/.local/share/mementofs` on Linux,
+`~/Library/Application Support/mementofs` on macOS).
+
+## CLI
+
+```sh
+mementofs daemon [--stop] [--log-file FILE]     # shared daemon
+mementofs mcp [--standalone]                    # MCP over stdio (bridge or in-process)
+mementofs call <tool> [json] [--arg k=v ...]    # generic tool call; @file or - for stdin
+mementofs overview | search | read | write | link | forget
+mementofs tools [--json] | init | completions <shell>
+mementofs service install|uninstall|restart|status
+mementofs status [--json] | logs [--lines N] [--follow]
+mementofs export | import | doctor | restore-backup | compact
+```
+
+`mementofs call` and the friendly verbs are the no-MCP-registration interface: any agent with a
+shell can use the memory. `mementofs mcp` gives MCP clients the same six tools over stdio.
 
 ## OpenCode setup
 
