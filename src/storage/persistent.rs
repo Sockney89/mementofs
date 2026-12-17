@@ -8,6 +8,7 @@ use crate::index::registry::Overview;
 use crate::index::search::{SearchEngine, SearchError, SearchHit, SearchQuery};
 use crate::index::vector::{EmbedError, Embedder};
 use crate::model::{EdgeRelation, NodeId};
+use crate::scope::Scope;
 use crate::store::{MemoryStore, ReadOutcome, StoreError, StoreState, WriteError, WriteReceipt};
 
 use super::snapshot::{self, SnapshotState};
@@ -332,8 +333,18 @@ impl PersistentStore {
         paths: &[String],
         now: i64,
     ) -> Result<Vec<ReadOutcome>, PersistentError> {
+        self.read_scoped(paths, now, None)
+    }
+
+    /// Read nodes with scent filtered to an optional containment scope.
+    pub fn read_scoped(
+        &mut self,
+        paths: &[String],
+        now: i64,
+        scope: Option<&Scope>,
+    ) -> Result<Vec<ReadOutcome>, PersistentError> {
         self.ensure_healthy()?;
-        let outcomes = self.store.read(paths, now);
+        let outcomes = self.store.read_scoped(paths, now, scope);
         for outcome in &outcomes {
             if let ReadOutcome::Found { node_id, .. } = outcome {
                 if let Some(node) = self.store.node_by_id(*node_id) {

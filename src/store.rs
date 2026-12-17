@@ -13,6 +13,7 @@ use smallvec::SmallVec;
 use crate::contract::{ContractError, WriteInput, extract_wikilinks, validate};
 use crate::index::registry::{Overview, RegistryIndex};
 use crate::model::{EdgeRelation, MemoryNode, NodeId, SECS_PER_DAY};
+use crate::scope::Scope;
 
 /// Where an edge came from, so a body rewrite only removes wikilink edges.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -419,6 +420,16 @@ impl MemoryStore {
     /// The 1..=5 bound from the MCP specification is enforced at the tool
     /// boundary; the store accepts any number and skips duplicate paths.
     pub fn read(&mut self, paths: &[String], now: i64) -> Vec<ReadOutcome> {
+        self.read_scoped(paths, now, None)
+    }
+
+    /// Read paths, hiding scent links whose other endpoint is outside `scope`.
+    pub fn read_scoped(
+        &mut self,
+        paths: &[String],
+        now: i64,
+        scope: Option<&Scope>,
+    ) -> Vec<ReadOutcome> {
         let mut seen = HashSet::new();
         let mut outcomes = Vec::new();
 
@@ -435,7 +446,7 @@ impl MemoryStore {
                 continue;
             }
             self.touch(id, now);
-            let rendered = self.render(id, now);
+            let rendered = self.render(id, now, scope);
             outcomes.push(ReadOutcome::Found {
                 path: path.clone(),
                 node_id: id,
@@ -972,17 +983,21 @@ impl MemoryStore {
         }
     }
 
-    fn render(&self, id: NodeId, now: i64) -> String {
+    fn render(&self, id: NodeId, now: i64, scope: Option<&Scope>) -> String {
         let node = &self.nodes[&id];
         let mut out = String::new();
 
         if let Some(newer) = node.superseded_by.and_then(|newer| self.nodes.get(&newer)) {
-            out.push_str(&format!(
-                "> **SUPERSEDED** by `{}` (imp: {:.2}): {}\n>\n",
-                newer.path,
-                newer.effective_importance(now),
-                escape_summary(&newer.summary)
-            ));
+            if scope.is_none_or(|scope| scope.contains(&newer.path)) {
+                out.push_str(&format!(
+                    "> **SUPERSEDED** by `{}` (imp: {:.2}): {}\n>\n",
+                    newer.path,
+                    newer.effective_importance(now),
+                    escape_summary(&newer.summary)
+                ));
+            } else {
+                out.push_str("> **SUPERSEDED** by a memory outside this scope.\n>\n");
+            }
         }
 
         out.push_str(&format!(
@@ -1010,6 +1025,7 @@ impl MemoryStore {
                     .collect()
             })
             .unwrap_or_default();
+        outbound.retain(|(_, node)| scope.is_none_or(|scope| scope.contains(&node.path)));
         outbound.sort_by(|a, b| {
             b.1.effective_importance(now)
                 .total_cmp(&a.1.effective_importance(now))
@@ -1030,6 +1046,7 @@ impl MemoryStore {
                     .collect()
             })
             .unwrap_or_default();
+        inbound.retain(|(_, node)| scope.is_none_or(|scope| scope.contains(&node.path)));
         inbound.sort_by(|a, b| {
             b.1.effective_importance(now)
                 .total_cmp(&a.1.effective_importance(now))
@@ -1516,6 +1533,63 @@ mod tests {
             .map(|n| n.path.as_str())
             .collect();
         assert_eq!(all, vec!["/projects/demo/a"]);
+    }
+
+    #[test]
+    fn scoped_read_hides_cross_scope_scent_and_supersede_details() {
+        use crate::scope::Scope;
+
+        let mut store = MemoryStore::new();
+        write(&mut store, "/projects/allowed/a");
+        write(&mut store, "/projects/other/b");
+        store
+            .link(
+                "/projects/allowed/a",
+                "/projects/other/b",
+                EdgeRelation::Calls,
+                false,
+            )
+            .unwrap();
+        store
+            .link(
+                "/projects/other/b",
+                "/projects/allowed/a",
+                EdgeRelation::DependsOn,
+                false,
+            )
+            .unwrap();
+
+        let scope = Scope::parse("/projects/allowed").unwrap();
+        let path = "/projects/allowed/a".to_string();
+
+        let outcomes = store.read_scoped(std::slice::from_ref(&path), NOW, Some(&scope));
+        let ReadOutcome::Found { rendered, .. } = &outcomes[0] else {
+            panic!("expected found");
+        };
+        assert!(!rendered.contains("/projects/other/b"), "{rendered}");
+
+        let outcomes = store.read(std::slice::from_ref(&path), NOW);
+        let ReadOutcome::Found { rendered, .. } = &outcomes[0] else {
+            panic!("expected found");
+        };
+        assert!(rendered.contains("/projects/other/b"), "{rendered}");
+
+        // The replacement is out of scope: the banner must stay generic.
+        store
+            .write(
+                input("/projects/other/c").with_supersedes("/projects/allowed/a"),
+                NOW + 1,
+            )
+            .unwrap();
+        let outcomes = store.read_scoped(std::slice::from_ref(&path), NOW + 2, Some(&scope));
+        let ReadOutcome::Found { rendered, .. } = &outcomes[0] else {
+            panic!("expected found");
+        };
+        assert!(
+            rendered.contains("by a memory outside this scope"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("/projects/other/c"), "{rendered}");
     }
 
     #[test]
