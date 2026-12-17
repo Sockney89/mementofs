@@ -20,6 +20,12 @@ fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).to_string()
 }
 
+fn cli_ok(args: &[&str]) -> Output {
+    let output = cli(args);
+    assert!(output.status.success(), "{}", stderr(&output));
+    output
+}
+
 #[test]
 fn call_accepts_arg_overrides() {
     let dir = tempfile::tempdir().unwrap();
@@ -124,4 +130,124 @@ fn service_install_dry_run_shows_the_platform_artifact() {
     assert!(text.contains("systemctl --user"), "{text}");
     #[cfg(target_os = "macos")]
     assert!(text.contains("launchctl"), "{text}");
+}
+
+#[test]
+fn friendly_verbs_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    let _guard = DaemonGuard::new(dir.path());
+    let data_dir = dir.path().to_str().unwrap();
+
+    for path in ["/projects/demo/a", "/projects/demo/b"] {
+        cli_ok(&[
+            "--data-dir",
+            data_dir,
+            "write",
+            "--path",
+            path,
+            "--title",
+            "Friendly note",
+            "--summary",
+            "A sufficiently long one-line summary.",
+            "--body",
+            "body",
+            "--tags",
+            "demo,friendly",
+            "--ttl-tier",
+            "sprint",
+        ]);
+    }
+
+    let search = cli_ok(&[
+        "--data-dir",
+        data_dir,
+        "search",
+        "friendly",
+        "--tags-all",
+        "demo",
+    ]);
+    let hits: Value = serde_json::from_slice(&search.stdout).unwrap();
+    assert_eq!(hits.as_array().unwrap().len(), 2);
+
+    let read = cli_ok(&["--data-dir", data_dir, "read", "/projects/demo/a"]);
+    assert!(String::from_utf8_lossy(&read.stdout).contains("Title: Friendly note"));
+
+    let linked = cli_ok(&[
+        "--data-dir",
+        data_dir,
+        "link",
+        "/projects/demo/a",
+        "/projects/demo/b",
+        "--relation",
+        "calls",
+    ]);
+    assert_eq!(
+        String::from_utf8_lossy(&linked.stdout).trim(),
+        r#"{"changed":true}"#
+    );
+
+    cli_ok(&["--data-dir", data_dir, "forget", "/projects/demo/b"]);
+    let read = cli_ok(&["--data-dir", data_dir, "read", "/projects/demo/b"]);
+    assert!(String::from_utf8_lossy(&read.stdout).contains("Path not found"));
+}
+
+#[test]
+fn logs_prints_daemon_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let _guard = DaemonGuard::new(dir.path());
+    call_json(dir.path(), "memento_overview", "{}");
+    let output = cli_ok(&[
+        "--data-dir",
+        dir.path().to_str().unwrap(),
+        "logs",
+        "--lines",
+        "20",
+    ]);
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("mementofs daemon:"), "{text}");
+}
+
+#[test]
+fn status_reports_uptime_sizes_and_log_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let _guard = DaemonGuard::new(dir.path());
+    call_json(dir.path(), "memento_overview", "{}");
+
+    let output = cli_ok(&[
+        "--data-dir",
+        dir.path().to_str().unwrap(),
+        "status",
+        "--json",
+    ]);
+    let status: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(status["running"], true);
+    assert!(status["uptime_secs"].is_number());
+    assert!(status["snapshot_bytes"].is_number());
+    assert!(status["data_dir_bytes"].is_number());
+    assert!(status["log_path"].as_str().unwrap().ends_with("daemon.log"));
+    assert_eq!(status["stats"]["poisoned"], false);
+}
+
+#[test]
+fn doctor_switches_to_live_mode_while_running() {
+    let dir = tempfile::tempdir().unwrap();
+    let _guard = DaemonGuard::new(dir.path());
+    call_json(dir.path(), "memento_overview", "{}");
+
+    let output = cli_ok(&[
+        "--data-dir",
+        dir.path().to_str().unwrap(),
+        "doctor",
+        "--json",
+    ]);
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["live"], true);
+    assert_eq!(report["status"]["running"], true);
+}
+
+#[test]
+fn version_matches_the_package() {
+    let output = cli_ok(&["--version"]);
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains(env!("CARGO_PKG_VERSION")), "{text}");
 }

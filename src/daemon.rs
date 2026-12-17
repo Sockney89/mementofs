@@ -17,8 +17,9 @@ use tokio::io::{AsyncRead, AsyncWrite, BufReader, BufWriter};
 use tokio::sync::Notify;
 
 use crate::ipc::{self, Endpoint, IpcListener, IpcStream};
+use crate::logging;
 use crate::mcp::{self, Session, SharedStore};
-use crate::storage::{PersistentStore, StorageConfig};
+use crate::storage::{PersistentStore, SNAPSHOT_FILE, StorageConfig};
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -102,20 +103,24 @@ fn remove_discovery(data_dir: &Path) {
 }
 
 /// Run the daemon until SIGINT/SIGTERM or a `mementofs/shutdown` request.
-pub async fn run(data_dir: PathBuf) -> Result<(), BoxError> {
+pub async fn run(data_dir: PathBuf, log_file: Option<PathBuf>) -> Result<(), BoxError> {
+    match &log_file {
+        Some(path) => logging::init_file(path)?,
+        None => logging::init_stderr(),
+    }
     ensure_data_dir(&data_dir)?;
     let _lock = DataDirLock::acquire(&data_dir)?;
 
     let endpoint = Endpoint::for_data_dir(&data_dir);
     let mut listener = IpcListener::bind(&endpoint).await?;
     let (store, report) = PersistentStore::open(StorageConfig::new(&data_dir))?;
-    eprintln!(
+    logging::log(format!(
         "mementofs daemon: listening on {} (snapshot: {}, replayed records: {}, truncated: {} bytes)",
         endpoint.describe(),
         report.snapshot_loaded,
         report.records_replayed,
         report.bytes_truncated
-    );
+    ));
 
     let shared: SharedStore = Arc::new(Mutex::new(store));
     let shutdown = Arc::new(Notify::new());
@@ -152,7 +157,7 @@ pub async fn run(data_dir: PathBuf) -> Result<(), BoxError> {
                         });
                     }
                     Err(error) => {
-                        eprintln!("mementofs daemon: accept failed: {error}");
+                        logging::log(format!("mementofs daemon: accept failed: {error}"));
                         break;
                     }
                 }
@@ -164,7 +169,7 @@ pub async fn run(data_dir: PathBuf) -> Result<(), BoxError> {
     {
         let mut store = shared.lock();
         if let Err(error) = store.snapshot(crate::unix_now()) {
-            eprintln!("mementofs daemon: final snapshot failed: {error}");
+            logging::log(format!("mementofs daemon: final snapshot failed: {error}"));
         }
     }
     remove_discovery(&data_dir);
@@ -173,7 +178,7 @@ pub async fn run(data_dir: PathBuf) -> Result<(), BoxError> {
         let Endpoint::Unix(path) = &endpoint;
         let _ = fs::remove_file(path);
     }
-    eprintln!("mementofs daemon: stopped");
+    logging::log("mementofs daemon: stopped");
     Ok(())
 }
 
@@ -216,14 +221,39 @@ pub async fn status(data_dir: &Path) -> Value {
             Ok(Ok(stats)) => Some(stats),
             _ => None,
         };
+    let uptime_secs = discovery
+        .as_ref()
+        .map(|discovery| crate::unix_now().saturating_sub(discovery.started_at));
+    let snapshot_bytes = std::fs::metadata(data_dir.join(SNAPSHOT_FILE))
+        .map(|metadata| metadata.len())
+        .unwrap_or(0);
+    let log_path = data_dir.join("daemon.log");
+
     json!({
         "running": stats.is_some(),
         "data_dir": data_dir.display().to_string(),
         "endpoint": endpoint.describe(),
+        "uptime_secs": uptime_secs,
+        "snapshot_bytes": snapshot_bytes,
+        "data_dir_bytes": directory_bytes(data_dir),
+        "log_path": log_path.display().to_string(),
         "discovery": discovery,
         "discovery_stale": discovery.is_some() && stats.is_none(),
         "stats": stats,
     })
+}
+
+fn directory_bytes(data_dir: &Path) -> u64 {
+    std::fs::read_dir(data_dir)
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .filter_map(|entry| entry.metadata().ok())
+                .filter(|metadata| metadata.is_file())
+                .map(|metadata| metadata.len())
+                .sum()
+        })
+        .unwrap_or(0)
 }
 
 async fn request_stats(endpoint: &Endpoint) -> io::Result<Value> {

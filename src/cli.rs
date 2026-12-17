@@ -25,6 +25,7 @@ use tokio::io::{AsyncBufRead, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 
 use crate::daemon::{self, DataDirLock};
 use crate::ipc::{self, Endpoint, IpcStream};
+use crate::model::{EdgeRelation, TtlTier};
 use crate::storage::{PersistentStore, StorageConfig};
 use crate::{archive, maintenance, service};
 
@@ -48,6 +49,9 @@ enum Command {
         /// Stop the running daemon instead of starting one.
         #[arg(long)]
         stop: bool,
+        /// Append daemon logs to this file instead of stderr.
+        #[arg(long, value_name = "FILE")]
+        log_file: Option<PathBuf>,
     },
     /// Speak MCP over stdio.
     Mcp {
@@ -67,6 +71,101 @@ enum Command {
         /// Pretty-print JSON output.
         #[arg(long)]
         pretty: bool,
+    },
+    /// Discover the memory tree (Layer 1).
+    Overview {
+        /// Restrict to a virtual path namespace.
+        #[arg(long, value_name = "PATH")]
+        prefix: Option<String>,
+        /// Print the full result object.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Search memory headers (Layer 2).
+    Search {
+        /// Natural-language or keyword query.
+        query: Option<String>,
+        /// Comma-separated tags that must all match.
+        #[arg(long, value_delimiter = ',')]
+        tags_all: Vec<String>,
+        /// Comma-separated tags where at least one must match.
+        #[arg(long, value_delimiter = ',')]
+        tags_any: Vec<String>,
+        /// Restrict to a virtual path namespace.
+        #[arg(long, value_name = "PATH")]
+        prefix: Option<String>,
+        /// Drop memories below this effective importance.
+        #[arg(long)]
+        min_importance: Option<f32>,
+        /// Include memories that were superseded.
+        #[arg(long)]
+        include_superseded: bool,
+        /// Maximum number of results (1..25).
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Print the full result object.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Read one or more memories with their link scent.
+    Read {
+        /// Virtual paths to read (1..5).
+        #[arg(required = true, num_args = 1..)]
+        paths: Vec<String>,
+        /// Print the full result object.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Write one atomic memory.
+    Write {
+        #[arg(long)]
+        path: String,
+        #[arg(long)]
+        title: String,
+        #[arg(long)]
+        summary: String,
+        #[arg(long)]
+        body: String,
+        /// Comma-separated tags (2..8).
+        #[arg(long, value_delimiter = ',')]
+        tags: Vec<String>,
+        /// Longevity tier.
+        #[arg(long, value_parser = parse_ttl_tier)]
+        ttl_tier: TtlTier,
+        /// Base importance in [0, 1].
+        #[arg(long)]
+        importance: Option<f32>,
+        /// Typed link as PATH=RELATION (repeatable).
+        #[arg(long = "link", value_name = "PATH=RELATION")]
+        links: Vec<String>,
+        /// Mark another memory as superseded by this one.
+        #[arg(long)]
+        supersedes: Option<String>,
+        /// Print the full result object.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Add or remove a typed link between two memories.
+    Link {
+        source: String,
+        target: String,
+        #[arg(long, value_parser = parse_relation)]
+        relation: EdgeRelation,
+        /// Remove the link instead of adding it.
+        #[arg(long)]
+        remove: bool,
+        /// Print the full result object.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Delete a memory.
+    Forget {
+        path: String,
+        #[arg(long)]
+        reason: Option<String>,
+        /// Print the full result object.
+        #[arg(long)]
+        json: bool,
     },
     /// List the MCP tools exposed by the server.
     Tools {
@@ -92,6 +191,15 @@ enum Command {
         /// Machine-readable output.
         #[arg(long)]
         json: bool,
+    },
+    /// Show the daemon log.
+    Logs {
+        /// Number of trailing lines to print.
+        #[arg(long, default_value_t = 100)]
+        lines: usize,
+        /// Keep following appended lines.
+        #[arg(long)]
+        follow: bool,
     },
     /// Export memories to a portable JSONL archive (daemon must be stopped).
     Export {
@@ -152,6 +260,8 @@ enum ServiceAction {
     },
     /// Stop and remove the per-user service.
     Uninstall,
+    /// Restart the per-user service.
+    Restart,
     /// Show whether the service is installed and running.
     Status,
 }
@@ -165,11 +275,11 @@ pub async fn run() -> Result<(), BoxError> {
     let data_dir = resolve_data_dir(cli.data_dir)?;
 
     match cli.command {
-        Command::Daemon { stop } => {
+        Command::Daemon { stop, log_file } => {
             if stop {
                 daemon::stop(&data_dir).await?;
             } else {
-                daemon::run(data_dir).await?;
+                daemon::run(data_dir, log_file).await?;
             }
         }
         Command::Mcp { standalone } => {
@@ -187,6 +297,82 @@ pub async fn run() -> Result<(), BoxError> {
         } => {
             run_call(&data_dir, &tool, arguments.as_deref(), &arg, pretty).await?;
         }
+        Command::Overview { prefix, json } => {
+            run_overview(&data_dir, prefix.as_deref(), output_mode(json)).await?;
+        }
+        Command::Search {
+            query,
+            tags_all,
+            tags_any,
+            prefix,
+            min_importance,
+            include_superseded,
+            limit,
+            json,
+        } => {
+            run_search(
+                &data_dir,
+                query,
+                tags_all,
+                tags_any,
+                prefix,
+                min_importance,
+                include_superseded,
+                limit,
+                output_mode(json),
+            )
+            .await?;
+        }
+        Command::Read { paths, json } => {
+            run_read(&data_dir, paths, output_mode(json)).await?;
+        }
+        Command::Write {
+            path,
+            title,
+            summary,
+            body,
+            tags,
+            ttl_tier,
+            importance,
+            links,
+            supersedes,
+            json,
+        } => {
+            run_write(
+                &data_dir,
+                path,
+                title,
+                summary,
+                body,
+                tags,
+                ttl_tier,
+                importance,
+                links,
+                supersedes,
+                output_mode(json),
+            )
+            .await?;
+        }
+        Command::Link {
+            source,
+            target,
+            relation,
+            remove,
+            json,
+        } => {
+            run_link(
+                &data_dir,
+                &source,
+                &target,
+                relation,
+                remove,
+                output_mode(json),
+            )
+            .await?;
+        }
+        Command::Forget { path, reason, json } => {
+            run_forget(&data_dir, &path, reason.as_deref(), output_mode(json)).await?;
+        }
         Command::Tools { json } => run_tools(json)?,
         Command::Init => run_init(),
         Command::Completions { shell } => run_completions(shell),
@@ -195,6 +381,7 @@ pub async fn run() -> Result<(), BoxError> {
             let status = daemon::status(&data_dir).await;
             print_status(&status, json);
         }
+        Command::Logs { lines, follow } => run_logs(&data_dir, lines, follow)?,
         Command::Export { out, encrypt } => run_export(&data_dir, &out, encrypt)?,
         Command::Import { input, force } => run_import(&data_dir, &input, force)?,
         Command::Doctor { json } => run_doctor(&data_dir, json).await?,
@@ -343,18 +530,17 @@ async fn ensure_daemon(endpoint: &Endpoint, data_dir: &Path) -> io::Result<IpcSt
 
 fn spawn_daemon(data_dir: &Path) -> io::Result<std::process::Child> {
     let executable = std::env::current_exe()?;
-    let log = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(data_dir.join("daemon.log"))?;
+    let log_path = data_dir.join("daemon.log");
     let mut command = ProcessCommand::new(executable);
     command
         .arg("daemon")
         .arg("--data-dir")
         .arg(data_dir)
+        .arg("--log-file")
+        .arg(&log_path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::from(log));
+        .stderr(Stdio::null());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -362,6 +548,20 @@ fn spawn_daemon(data_dir: &Path) -> io::Result<std::process::Child> {
         command.creation_flags(CREATE_NO_WINDOW);
     }
     command.spawn()
+}
+
+#[derive(Debug, Clone, Copy)]
+enum OutputMode {
+    Text { pretty: bool },
+    Json,
+}
+
+fn output_mode(json: bool) -> OutputMode {
+    if json {
+        OutputMode::Json
+    } else {
+        OutputMode::Text { pretty: false }
+    }
 }
 
 async fn run_call(
@@ -372,7 +572,15 @@ async fn run_call(
     pretty: bool,
 ) -> Result<(), BoxError> {
     let arguments = build_arguments(arguments, overrides)?;
+    run_tool(data_dir, tool, arguments, OutputMode::Text { pretty }).await
+}
 
+async fn run_tool(
+    data_dir: &Path,
+    tool: &str,
+    arguments: Value,
+    mode: OutputMode,
+) -> Result<(), BoxError> {
     daemon::ensure_data_dir(data_dir)?;
     let endpoint = Endpoint::for_data_dir(data_dir);
     let stream = ensure_daemon(&endpoint, data_dir).await?;
@@ -408,19 +616,218 @@ async fn run_call(
         return Err(io::Error::other(format!("MCP error: {error}")).into());
     }
     let result = &response["result"];
-    let text = result["content"][0]["text"].as_str().unwrap_or("");
-    if pretty {
-        match serde_json::from_str::<Value>(text) {
-            Ok(value) => println!("{}", serde_json::to_string_pretty(&value)?),
-            Err(_) => println!("{text}"),
+    match mode {
+        OutputMode::Json => println!("{}", serde_json::to_string_pretty(result)?),
+        OutputMode::Text { pretty } => {
+            let text = result["content"][0]["text"].as_str().unwrap_or("");
+            if pretty {
+                match serde_json::from_str::<Value>(text) {
+                    Ok(value) => println!("{}", serde_json::to_string_pretty(&value)?),
+                    Err(_) => println!("{text}"),
+                }
+            } else {
+                println!("{text}");
+            }
         }
-    } else {
-        println!("{text}");
     }
     if result["isError"].as_bool() == Some(true) {
         return Err(io::Error::other("tool call reported an error").into());
     }
     Ok(())
+}
+
+async fn run_overview(
+    data_dir: &Path,
+    prefix: Option<&str>,
+    mode: OutputMode,
+) -> Result<(), BoxError> {
+    let mut arguments = json!({});
+    if let Some(prefix) = prefix {
+        arguments["path_prefix"] = json!(prefix);
+    }
+    run_tool(data_dir, "memento_overview", arguments, mode).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_search(
+    data_dir: &Path,
+    query: Option<String>,
+    tags_all: Vec<String>,
+    tags_any: Vec<String>,
+    prefix: Option<String>,
+    min_importance: Option<f32>,
+    include_superseded: bool,
+    limit: Option<usize>,
+    mode: OutputMode,
+) -> Result<(), BoxError> {
+    let mut arguments = json!({});
+    if let Some(query) = query {
+        arguments["query"] = json!(query);
+    }
+    if !tags_all.is_empty() {
+        arguments["tags_all"] = json!(tags_all);
+    }
+    if !tags_any.is_empty() {
+        arguments["tags_any"] = json!(tags_any);
+    }
+    if let Some(prefix) = prefix {
+        arguments["path_prefix"] = json!(prefix);
+    }
+    if let Some(min_importance) = min_importance {
+        arguments["min_importance"] = json!(min_importance);
+    }
+    if include_superseded {
+        arguments["include_superseded"] = json!(true);
+    }
+    if let Some(limit) = limit {
+        arguments["limit"] = json!(limit);
+    }
+    run_tool(data_dir, "memento_search", arguments, mode).await
+}
+
+async fn run_read(data_dir: &Path, paths: Vec<String>, mode: OutputMode) -> Result<(), BoxError> {
+    run_tool(data_dir, "memento_read", json!({ "paths": paths }), mode).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_write(
+    data_dir: &Path,
+    path: String,
+    title: String,
+    summary: String,
+    body: String,
+    tags: Vec<String>,
+    ttl_tier: TtlTier,
+    importance: Option<f32>,
+    links: Vec<String>,
+    supersedes: Option<String>,
+    mode: OutputMode,
+) -> Result<(), BoxError> {
+    let mut arguments = json!({
+        "path": path,
+        "title": title,
+        "summary": summary,
+        "body": body,
+        "tags": tags,
+        "ttl_tier": ttl_tier,
+    });
+    if let Some(importance) = importance {
+        arguments["importance"] = json!(importance);
+    }
+    if !links.is_empty() {
+        let parsed: Vec<Value> = links
+            .iter()
+            .map(|entry| {
+                let (target, relation) = entry.split_once('=').ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("--link expects PATH=RELATION, got `{entry}`"),
+                    )
+                })?;
+                let relation = parse_relation(relation)
+                    .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
+                Ok(json!({ "target_path": target, "relation": relation }))
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        arguments["links"] = json!(parsed);
+    }
+    if let Some(supersedes) = supersedes {
+        arguments["supersedes_path"] = json!(supersedes);
+    }
+    run_tool(data_dir, "memento_write", arguments, mode).await
+}
+
+async fn run_link(
+    data_dir: &Path,
+    source: &str,
+    target: &str,
+    relation: EdgeRelation,
+    remove: bool,
+    mode: OutputMode,
+) -> Result<(), BoxError> {
+    let arguments = json!({
+        "source_path": source,
+        "target_path": target,
+        "relation": relation,
+        "remove": remove,
+    });
+    run_tool(data_dir, "memento_link", arguments, mode).await
+}
+
+async fn run_forget(
+    data_dir: &Path,
+    path: &str,
+    reason: Option<&str>,
+    mode: OutputMode,
+) -> Result<(), BoxError> {
+    let mut arguments = json!({ "path": path });
+    if let Some(reason) = reason {
+        arguments["reason"] = json!(reason);
+    }
+    run_tool(data_dir, "memento_forget", arguments, mode).await
+}
+
+fn parse_ttl_tier(value: &str) -> Result<TtlTier, String> {
+    match value {
+        "ephemeral" => Ok(TtlTier::Ephemeral),
+        "sprint" => Ok(TtlTier::Sprint),
+        "architectural" => Ok(TtlTier::Architectural),
+        "permanent" => Ok(TtlTier::Permanent),
+        other => Err(format!(
+            "invalid ttl tier `{other}` (ephemeral|sprint|architectural|permanent)"
+        )),
+    }
+}
+
+fn parse_relation(value: &str) -> Result<EdgeRelation, String> {
+    match value {
+        "relates_to" => Ok(EdgeRelation::RelatesTo),
+        "depends_on" => Ok(EdgeRelation::DependsOn),
+        "implements" => Ok(EdgeRelation::Implements),
+        "calls" => Ok(EdgeRelation::Calls),
+        "supersedes" => Ok(EdgeRelation::Supersedes),
+        other => Err(format!(
+            "invalid relation `{other}` (relates_to|depends_on|implements|calls|supersedes)"
+        )),
+    }
+}
+
+fn run_logs(data_dir: &Path, lines: usize, follow: bool) -> Result<(), BoxError> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+
+    let path = data_dir.join("daemon.log");
+    if !path.exists() {
+        println!("no daemon log at {}", path.display());
+        return Ok(());
+    }
+
+    let content = std::fs::read_to_string(&path)?;
+    let all: Vec<&str> = content.lines().collect();
+    let start = all.len().saturating_sub(lines);
+    for line in &all[start..] {
+        println!("{line}");
+    }
+    if !follow {
+        return Ok(());
+    }
+
+    let mut offset = content.len() as u64;
+    loop {
+        std::thread::sleep(Duration::from_millis(250));
+        let len = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+        if len < offset {
+            offset = 0; // rotated
+        }
+        if len > offset {
+            let mut file = std::fs::File::open(&path)?;
+            file.seek(SeekFrom::Start(offset))?;
+            let mut appended = String::new();
+            file.read_to_string(&mut appended)?;
+            print!("{appended}");
+            io::stdout().flush()?;
+            offset = len;
+        }
+    }
 }
 
 fn passphrase_from_env() -> Result<String, BoxError> {
@@ -507,7 +914,16 @@ fn run_import(data_dir: &Path, input: &Path, force: bool) -> Result<(), BoxError
 async fn run_doctor(data_dir: &Path, as_json: bool) -> Result<(), BoxError> {
     let status = daemon::status(data_dir).await;
     if status["running"].as_bool() == Some(true) {
-        return Err(io::Error::other("stop the mementofs daemon before running doctor").into());
+        if as_json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({ "live": true, "status": status }))?
+            );
+        } else {
+            println!("daemon is running: live checks only (stop it for file-level verification)");
+            print_status(&status, false);
+        }
+        return Ok(());
     }
 
     let report = maintenance::doctor(data_dir)?;
@@ -605,6 +1021,10 @@ async fn run_service(data_dir: &Path, action: ServiceAction) -> Result<(), BoxEr
         ServiceAction::Uninstall => {
             service::uninstall()?;
             println!("removed the per-user mementofs service");
+        }
+        ServiceAction::Restart => {
+            service::restart()?;
+            println!("restarted the per-user mementofs service");
         }
         ServiceAction::Status => {
             let mut status = service::status()?;
@@ -721,8 +1141,12 @@ fn print_status(status: &Value, as_json: bool) {
     if status["running"].as_bool() == Some(true) {
         let stats = &status["stats"];
         println!(
-            "mementofs daemon: running (pid {}, {} nodes, WAL {} bytes)",
-            stats["pid"], stats["nodes"], stats["wal_bytes"]
+            "mementofs daemon: running (pid {}, v{}, up {}s, {} nodes, WAL {} bytes)",
+            stats["pid"],
+            stats["version"].as_str().unwrap_or("?"),
+            status["uptime_secs"].as_i64().unwrap_or(0),
+            stats["nodes"],
+            stats["wal_bytes"]
         );
     } else {
         println!("mementofs daemon: not running");
@@ -732,6 +1156,17 @@ fn print_status(status: &Value, as_json: bool) {
     }
     if let Some(endpoint) = status["endpoint"].as_str() {
         println!("endpoint: {endpoint}");
+    }
+    println!(
+        "snapshot: {} bytes, data dir: {} bytes",
+        status["snapshot_bytes"].as_u64().unwrap_or(0),
+        status["data_dir_bytes"].as_u64().unwrap_or(0)
+    );
+    if let Some(log) = status["log_path"].as_str() {
+        println!("log: {log}");
+    }
+    if status["discovery_stale"].as_bool() == Some(true) {
+        println!("warning: daemon.json is stale (the daemon is not answering)");
     }
 }
 
