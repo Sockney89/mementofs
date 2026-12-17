@@ -3,17 +3,20 @@
 //! These operate directly on a data directory and therefore require the
 //! daemon to be stopped (the exclusive lock enforces it).
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::Path;
 
 use serde::Serialize;
+use serde_json::Value;
 
 use crate::daemon::DataDirLock;
 use crate::model::SECS_PER_DAY;
 use crate::storage::snapshot;
 use crate::storage::wal;
 use crate::storage::{PersistentStore, SNAPSHOT_FILE, StorageConfig, WAL_FILE};
+use crate::store::IntegrityIssue;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -48,6 +51,14 @@ pub(crate) struct BackupCheck {
     pub error: Option<String>,
 }
 
+/// Structural graph check.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct IntegrityCheck {
+    pub ok: bool,
+    pub issues: Vec<IntegrityIssue>,
+    pub error: Option<String>,
+}
+
 /// Result of `mementofs doctor`.
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct DoctorReport {
@@ -55,6 +66,23 @@ pub(crate) struct DoctorReport {
     pub snapshot: SnapshotCheck,
     pub wal: WalCheck,
     pub backups: Vec<BackupCheck>,
+    pub integrity: IntegrityCheck,
+}
+
+/// Aggregated audit-log view.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct AuditSummary {
+    pub total: usize,
+    pub by_tool: BTreeMap<String, u64>,
+    pub by_outcome: BTreeMap<String, u64>,
+    pub by_scope: BTreeMap<String, u64>,
+}
+
+/// Result of `mementofs audit`.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct AuditReport {
+    pub summary: AuditSummary,
+    pub recent: Vec<Value>,
 }
 
 /// Result of `mementofs restore-backup`.
@@ -153,11 +181,86 @@ pub(crate) fn doctor(data_dir: &Path) -> Result<DoctorReport, BoxError> {
         }
     }
 
+    let integrity = match crate::storage::persistent::recover_in_memory(data_dir) {
+        Ok(recovered) => {
+            let issues = recovered.store.integrity_issues();
+            IntegrityCheck {
+                ok: issues.is_empty(),
+                issues,
+                error: None,
+            }
+        }
+        Err(error) => IntegrityCheck {
+            ok: false,
+            issues: Vec::new(),
+            error: Some(error.to_string()),
+        },
+    };
+
     Ok(DoctorReport {
         data_dir: data_dir.display().to_string(),
         snapshot,
         wal,
         backups,
+        integrity,
+    })
+}
+
+/// Summarize the audit log, optionally under a namespace prefix.
+pub(crate) fn audit(
+    data_dir: &Path,
+    prefix: Option<&str>,
+    limit: usize,
+) -> Result<AuditReport, BoxError> {
+    let path = data_dir.join("audit.log");
+    let content = match std::fs::read_to_string(&path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(error.into()),
+    };
+    let mut entries: Vec<Value> = content
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+
+    if let Some(prefix) = prefix {
+        entries.retain(|entry| {
+            entry
+                .get("scope")
+                .and_then(Value::as_str)
+                .is_some_and(|scope| {
+                    scope == prefix
+                        || scope
+                            .strip_prefix(prefix)
+                            .is_some_and(|rest| rest.starts_with('/'))
+                })
+        });
+    }
+
+    let mut by_tool: BTreeMap<String, u64> = BTreeMap::new();
+    let mut by_outcome: BTreeMap<String, u64> = BTreeMap::new();
+    let mut by_scope: BTreeMap<String, u64> = BTreeMap::new();
+    for entry in &entries {
+        *by_tool
+            .entry(entry["tool"].as_str().unwrap_or("unknown").to_string())
+            .or_default() += 1;
+        *by_outcome
+            .entry(entry["outcome"].as_str().unwrap_or("unknown").to_string())
+            .or_default() += 1;
+        *by_scope
+            .entry(entry["scope"].as_str().unwrap_or("unscoped").to_string())
+            .or_default() += 1;
+    }
+
+    let start = entries.len().saturating_sub(limit);
+    Ok(AuditReport {
+        summary: AuditSummary {
+            total: entries.len(),
+            by_tool,
+            by_outcome,
+            by_scope,
+        },
+        recent: entries[start..].to_vec(),
     })
 }
 
@@ -303,6 +406,30 @@ mod tests {
         assert!(report.wal.present);
         assert_eq!(report.wal.records, 1);
         assert_eq!(report.wal.truncated_bytes, 0);
+        assert!(report.integrity.ok);
+        assert!(report.integrity.issues.is_empty());
+    }
+
+    #[test]
+    fn audit_summarizes_and_filters_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let lines = [
+            r#"{"ts":1,"scope":"/projects/a","tool":"memento_search","paths":[],"outcome":"ok"}"#,
+            r#"{"ts":2,"scope":"/projects/a/b","tool":"memento_write","paths":["/projects/a/b"],"outcome":"tool_error"}"#,
+            r#"{"ts":3,"scope":null,"tool":"memento_overview","paths":[],"outcome":"ok"}"#,
+            "not json",
+        ];
+        std::fs::write(dir.path().join("audit.log"), lines.join("\n")).unwrap();
+
+        let report = audit(dir.path(), None, 2).unwrap();
+        assert_eq!(report.summary.total, 3);
+        assert_eq!(report.summary.by_tool["memento_search"], 1);
+        assert_eq!(report.summary.by_outcome["tool_error"], 1);
+        assert_eq!(report.recent.len(), 2);
+
+        let scoped = audit(dir.path(), Some("/projects/a"), 10).unwrap();
+        assert_eq!(scoped.summary.total, 2);
+        assert!(!scoped.summary.by_scope.contains_key("unscoped"));
     }
 
     #[test]

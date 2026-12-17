@@ -24,6 +24,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 
 use crate::daemon::{self, DataDirLock};
+use crate::index::duplicates::{DuplicateOptions, find_duplicates};
 use crate::ipc::{self, Endpoint, IpcStream};
 use crate::model::{EdgeRelation, TtlTier};
 use crate::scope::Scope;
@@ -204,6 +205,42 @@ enum Command {
         /// Keep following appended lines.
         #[arg(long)]
         follow: bool,
+    },
+    /// Show per-namespace memory statistics.
+    Stats {
+        /// Restrict counts to a virtual path namespace.
+        #[arg(long, value_name = "PATH", value_parser = parse_scope)]
+        prefix: Option<Scope>,
+        /// Machine-readable output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Report exact and near-duplicate memories (daemon must be stopped).
+    Duplicates {
+        /// Restrict to a virtual path namespace.
+        #[arg(long, value_name = "PATH", value_parser = parse_scope)]
+        prefix: Option<Scope>,
+        /// Minimum Jaccard similarity for near-duplicates.
+        #[arg(long, default_value_t = 0.75)]
+        threshold: f32,
+        /// Maximum reported pairs.
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        /// Machine-readable output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Summarize the containment audit log.
+    Audit {
+        /// Only entries whose scope falls under this prefix.
+        #[arg(long, value_name = "PATH", value_parser = parse_scope)]
+        prefix: Option<Scope>,
+        /// Recent entries to include.
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        /// Machine-readable output.
+        #[arg(long)]
+        json: bool,
     },
     /// Export memories to a portable JSONL archive (daemon must be stopped).
     Export {
@@ -411,6 +448,26 @@ pub async fn run() -> Result<(), BoxError> {
             print_status(&status, json);
         }
         Command::Logs { lines, follow } => run_logs(&data_dir, lines, follow)?,
+        Command::Stats { prefix, json } => {
+            run_stats(&data_dir, prefix.as_ref().map(Scope::as_str), json).await?;
+        }
+        Command::Duplicates {
+            prefix,
+            threshold,
+            limit,
+            json,
+        } => run_duplicates(
+            &data_dir,
+            prefix.as_ref().map(Scope::as_str),
+            threshold,
+            limit,
+            json,
+        )?,
+        Command::Audit {
+            prefix,
+            limit,
+            json,
+        } => run_audit(&data_dir, prefix.as_ref().map(Scope::as_str), limit, json)?,
         Command::Export { out, encrypt } => run_export(&data_dir, &out, encrypt)?,
         Command::Import { input, force } => run_import(&data_dir, &input, force)?,
         Command::Doctor { json } => run_doctor(&data_dir, json).await?,
@@ -907,6 +964,118 @@ fn run_logs(data_dir: &Path, lines: usize, follow: bool) -> Result<(), BoxError>
             offset = len;
         }
     }
+}
+
+async fn run_stats(data_dir: &Path, prefix: Option<&str>, as_json: bool) -> Result<(), BoxError> {
+    let stats = daemon::stats(data_dir, prefix).await;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&stats)?);
+        return Ok(());
+    }
+
+    if let Some(error) = stats["error"].as_str() {
+        println!("stats failed: {error}");
+        return Ok(());
+    }
+    if stats["running"].as_bool() == Some(true) {
+        println!("daemon: running (pid {})", stats["pid"]);
+    } else {
+        println!("daemon: not running (offline view)");
+    }
+    if let Some(prefix) = prefix {
+        println!("namespace: {prefix}");
+    }
+    let namespace = &stats["namespace"];
+    println!(
+        "nodes: {} (active {}, expired {}, superseded {})",
+        namespace["total_nodes"],
+        namespace["active_nodes"],
+        namespace["expired_nodes"],
+        namespace["superseded_nodes"]
+    );
+    println!(
+        "tags: {}, edges: {}, pending links: {}",
+        namespace["tags"], namespace["edges"], namespace["pending_links"]
+    );
+    println!(
+        "wal: {} bytes, snapshot: {} bytes, data dir: {} bytes",
+        stats["wal_bytes"], stats["snapshot_bytes"], stats["data_dir_bytes"]
+    );
+    Ok(())
+}
+
+fn run_duplicates(
+    data_dir: &Path,
+    prefix: Option<&str>,
+    threshold: f32,
+    limit: usize,
+    as_json: bool,
+) -> Result<(), BoxError> {
+    daemon::ensure_data_dir(data_dir)?;
+    let _lock = DataDirLock::acquire(data_dir)?;
+    let recovered = crate::storage::persistent::recover_in_memory(data_dir)?;
+    let options = DuplicateOptions {
+        prefix: prefix.map(str::to_string),
+        threshold,
+        limit,
+        ..DuplicateOptions::default()
+    };
+    let report = find_duplicates(&recovered.store, &options, crate::unix_now());
+
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+    println!(
+        "checked {} notes under {}",
+        report.nodes_checked,
+        prefix.unwrap_or("/")
+    );
+    if report.pairs.is_empty() {
+        println!("no duplicates above similarity {threshold:.2}");
+    }
+    for pair in &report.pairs {
+        println!(
+            "[{:.2} {:?}] {} <-> {}",
+            pair.similarity, pair.kind, pair.a.path, pair.b.path
+        );
+        if !pair.shared_tokens.is_empty() {
+            println!("  shared: {}", pair.shared_tokens.join(", "));
+        }
+        println!("  {} / {}", pair.a.title, pair.b.title);
+    }
+    Ok(())
+}
+
+fn run_audit(
+    data_dir: &Path,
+    prefix: Option<&str>,
+    limit: usize,
+    as_json: bool,
+) -> Result<(), BoxError> {
+    let report = maintenance::audit(data_dir, prefix, limit)?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+
+    println!("audit entries: {}", report.summary.total);
+    for (tool, count) in &report.summary.by_tool {
+        println!("  {tool:<20} {count}");
+    }
+    for (outcome, count) in &report.summary.by_outcome {
+        println!("  outcome {outcome:<12} {count}");
+    }
+    for (scope, count) in &report.summary.by_scope {
+        println!("  scope {scope:<18} {count}");
+    }
+    if !report.recent.is_empty() {
+        println!("\nrecent:");
+        for entry in &report.recent {
+            println!("{}", serde_json::to_string(entry)?);
+        }
+    }
+    Ok(())
 }
 
 fn passphrase_from_env() -> Result<String, BoxError> {
