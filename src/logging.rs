@@ -13,6 +13,7 @@ use std::sync::{Mutex, OnceLock};
 pub(crate) const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
 
 static SINK: OnceLock<Mutex<Sink>> = OnceLock::new();
+static AUDIT: OnceLock<Mutex<File>> = OnceLock::new();
 
 enum Sink {
     Stderr,
@@ -46,6 +47,36 @@ pub(crate) fn log(message: impl AsRef<str>) {
             let _ = file.flush();
         }
     }
+}
+
+/// Open (and rotate) the JSONL audit log used by the daemon.
+pub(crate) fn init_audit(path: &Path) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    rotate_over(path, MAX_LOG_BYTES)?;
+    let file = OpenOptions::new().create(true).append(true).open(path)?;
+    let _ = AUDIT.set(Mutex::new(file));
+    Ok(())
+}
+
+/// Append one tool-call audit entry.
+///
+/// Only path-like fields are recorded -- never bodies, summaries or secrets.
+pub(crate) fn audit_tool_call(scope: Option<&str>, tool: &str, paths: &[String], outcome: &str) {
+    let Some(sink) = AUDIT.get() else {
+        return;
+    };
+    let entry = serde_json::json!({
+        "ts": crate::unix_now(),
+        "scope": scope,
+        "tool": tool,
+        "paths": paths,
+        "outcome": outcome,
+    });
+    let mut file = sink.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _ = writeln!(file, "{entry}");
+    let _ = file.flush();
 }
 
 fn rotate_over(path: &Path, cap: u64) -> std::io::Result<bool> {

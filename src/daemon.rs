@@ -19,6 +19,7 @@ use tokio::sync::Notify;
 use crate::ipc::{self, Endpoint, IpcListener, IpcStream};
 use crate::logging;
 use crate::mcp::{self, Session, SharedStore};
+use crate::scope::Scope;
 use crate::storage::{PersistentStore, SNAPSHOT_FILE, StorageConfig};
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -113,6 +114,7 @@ pub async fn run(data_dir: PathBuf, log_file: Option<PathBuf>) -> Result<(), Box
 
     let endpoint = Endpoint::for_data_dir(&data_dir);
     let mut listener = IpcListener::bind(&endpoint).await?;
+    logging::init_audit(&data_dir.join("audit.log"))?;
     let (store, report) = PersistentStore::open(StorageConfig::new(&data_dir))?;
     logging::log(format!(
         "mementofs daemon: listening on {} (snapshot: {}, replayed records: {}, truncated: {} bytes)",
@@ -274,7 +276,7 @@ async fn handle_connection(
     shutdown: Arc<Notify>,
 ) -> io::Result<()> {
     let (reader, writer) = tokio::io::split(stream);
-    serve_session(reader, writer, shared, Some(shutdown)).await
+    serve_session(reader, writer, shared, Some(shutdown), None).await
 }
 
 /// Serve one MCP session over a reader/writer pair.
@@ -285,6 +287,7 @@ pub async fn serve_session<R, W>(
     writer: W,
     shared: SharedStore,
     shutdown: Option<Arc<Notify>>,
+    initial_scope: Option<Scope>,
 ) -> io::Result<()>
 where
     R: AsyncRead + Unpin,
@@ -292,7 +295,10 @@ where
 {
     let mut reader = BufReader::new(reader);
     let mut writer = BufWriter::new(writer);
-    let mut session = Session::default();
+    let mut session = Session {
+        initialized: false,
+        scope: initial_scope,
+    };
 
     while let Some(line) = ipc::read_message(&mut reader).await? {
         let message: Value = match serde_json::from_str(&line) {
@@ -310,6 +316,22 @@ where
 
         if let Some(method) = message.get("method").and_then(Value::as_str) {
             match method {
+                "mementofs/scope" => {
+                    let requested = message
+                        .get("params")
+                        .and_then(|params| params.get("scope"))
+                        .and_then(Value::as_str);
+                    match requested {
+                        Some(value) => {
+                            let scope = Scope::parse(value).map_err(|error| {
+                                io::Error::new(io::ErrorKind::InvalidInput, error.to_string())
+                            })?;
+                            session.scope = Some(scope);
+                        }
+                        None => session.scope = None,
+                    }
+                    continue;
+                }
                 "mementofs/shutdown" => {
                     let id = message.get("id").cloned().unwrap_or(Value::Null);
                     let reply = json!({
@@ -347,8 +369,24 @@ where
             }
         }
 
+        let audit = audit_target(&message);
         if let Some(reply) = mcp::handle_message(&mut session, &shared, message, crate::unix_now())
         {
+            if let Some((tool, paths)) = &audit {
+                let outcome = if reply.get("error").is_some() {
+                    "protocol_error"
+                } else if reply["result"]["isError"].as_bool() == Some(true) {
+                    "tool_error"
+                } else {
+                    "ok"
+                };
+                logging::audit_tool_call(
+                    session.scope.as_ref().map(Scope::as_str),
+                    tool,
+                    paths,
+                    outcome,
+                );
+            }
             ipc::write_message(&mut writer, &reply.to_string()).await?;
             if shared.lock().is_poisoned() {
                 if let Some(shutdown) = &shutdown {
@@ -362,6 +400,60 @@ where
     }
 
     Ok(())
+}
+
+fn audit_target(message: &Value) -> Option<(String, Vec<String>)> {
+    if message.get("method").and_then(Value::as_str) != Some("tools/call") {
+        return None;
+    }
+    let params = message.get("params")?;
+    let tool = params.get("name")?.as_str()?.to_string();
+    let arguments = params
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let paths = audit_paths(&tool, &arguments);
+    Some((tool, paths))
+}
+
+/// Path-like fields only: bodies, summaries and tags never reach the audit log.
+fn audit_paths(tool: &str, arguments: &Value) -> Vec<String> {
+    fn push(paths: &mut Vec<String>, value: Option<&Value>) {
+        if let Some(text) = value.and_then(Value::as_str) {
+            paths.push(text.to_string());
+        }
+    }
+    fn push_list(paths: &mut Vec<String>, value: Option<&Value>) {
+        if let Some(items) = value.and_then(Value::as_array) {
+            for item in items {
+                if let Some(text) = item.as_str() {
+                    paths.push(text.to_string());
+                }
+            }
+        }
+    }
+
+    let mut paths = Vec::new();
+    match tool {
+        "memento_write" => {
+            push(&mut paths, arguments.get("path"));
+            push(&mut paths, arguments.get("supersedes_path"));
+            if let Some(links) = arguments.get("links").and_then(Value::as_array) {
+                for link in links {
+                    push(&mut paths, link.get("target_path"));
+                }
+            }
+        }
+        "memento_read" => push_list(&mut paths, arguments.get("paths")),
+        "memento_link" => {
+            push(&mut paths, arguments.get("source_path"));
+            push(&mut paths, arguments.get("target_path"));
+        }
+        "memento_forget" => push(&mut paths, arguments.get("path")),
+        "memento_search" | "memento_overview" => push(&mut paths, arguments.get("path_prefix")),
+        _ => {}
+    }
+    paths
 }
 
 async fn wait_for_shutdown_signal() {
