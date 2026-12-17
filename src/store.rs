@@ -123,6 +123,80 @@ pub enum ReadOutcome {
     },
 }
 
+/// Namespace-level counts for `mementofs stats`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct StoreStats {
+    pub path_prefix: Option<String>,
+    pub total_nodes: usize,
+    /// Neither expired nor superseded.
+    pub active_nodes: usize,
+    /// TTL elapsed (may overlap with superseded).
+    pub expired_nodes: usize,
+    /// Replaced by a newer node (may overlap with expired).
+    pub superseded_nodes: usize,
+    pub tags: usize,
+    /// Outbound edges of nodes under the prefix.
+    pub edges: usize,
+    /// Unresolved target paths under the prefix.
+    pub pending_links: usize,
+}
+
+/// A structural inconsistency found by [`MemoryStore::integrity_issues`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum IntegrityIssue {
+    PathMapMismatch {
+        node_id: NodeId,
+        path: String,
+        node_path: String,
+    },
+    DanglingPath {
+        path: String,
+        node_id: NodeId,
+    },
+    MissingNodePath {
+        node_id: NodeId,
+        path: String,
+    },
+    MissingEdgeTarget {
+        source: NodeId,
+        target: NodeId,
+        relation: EdgeRelation,
+    },
+    MissingBacklink {
+        source: NodeId,
+        target: NodeId,
+        relation: EdgeRelation,
+    },
+    OrphanBacklink {
+        source: NodeId,
+        target: NodeId,
+        relation: EdgeRelation,
+    },
+    MissingSupersededTarget {
+        node_id: NodeId,
+        target: NodeId,
+    },
+    SelfSuperseded {
+        node_id: NodeId,
+    },
+    TagBitmapMismatch {
+        tag: String,
+        node_id: NodeId,
+    },
+    PendingSourceMissing {
+        path: String,
+        source: NodeId,
+    },
+    NextIdTooSmall {
+        next_id: NodeId,
+        max_node_id: NodeId,
+    },
+}
+
+/// Upper bound on issues reported for a badly corrupted store.
+const MAX_INTEGRITY_ISSUES: usize = 1_000;
+
 /// The authoritative in-memory graph.
 #[derive(Debug, Default)]
 pub struct MemoryStore {
@@ -772,6 +846,223 @@ impl MemoryStore {
         self.registry.overview(prefix, max_tags, now)
     }
 
+    /// Namespace-level counts for diagnostics.
+    pub fn stats(&self, prefix: Option<&str>, now: i64) -> StoreStats {
+        let mut stats = StoreStats {
+            path_prefix: prefix.map(str::to_string),
+            ..StoreStats::default()
+        };
+        let mut tags = HashSet::new();
+
+        for node in self.nodes_in_prefix(prefix.unwrap_or("/")) {
+            stats.total_nodes += 1;
+            let expired = node.is_expired(now);
+            let superseded = node.is_superseded();
+            if expired {
+                stats.expired_nodes += 1;
+            }
+            if superseded {
+                stats.superseded_nodes += 1;
+            }
+            if !expired && !superseded {
+                stats.active_nodes += 1;
+            }
+            tags.extend(node.tags.iter().cloned());
+            stats.edges += self.outbound.get(&node.id).map_or(0, Vec::len);
+        }
+
+        stats.tags = tags.len();
+        stats.pending_links = self
+            .unresolved
+            .keys()
+            .filter(|path| path_under_prefix(path, prefix))
+            .count();
+        stats
+    }
+
+    /// Check the graph's internal invariants (used by `mementofs doctor`).
+    pub fn integrity_issues(&self) -> Vec<IntegrityIssue> {
+        let mut issues = Vec::new();
+
+        for (path, id) in &self.paths {
+            match self.nodes.get(id) {
+                Some(node) if &node.path == path => {}
+                Some(node) => push_issue(
+                    &mut issues,
+                    IntegrityIssue::PathMapMismatch {
+                        node_id: *id,
+                        path: path.clone(),
+                        node_path: node.path.clone(),
+                    },
+                ),
+                None => push_issue(
+                    &mut issues,
+                    IntegrityIssue::DanglingPath {
+                        path: path.clone(),
+                        node_id: *id,
+                    },
+                ),
+            }
+            if issues.len() >= MAX_INTEGRITY_ISSUES {
+                return issues;
+            }
+        }
+
+        for (id, node) in &self.nodes {
+            if self.paths.get(&node.path) != Some(id) {
+                push_issue(
+                    &mut issues,
+                    IntegrityIssue::MissingNodePath {
+                        node_id: *id,
+                        path: node.path.clone(),
+                    },
+                );
+            }
+            if let Some(target) = node.superseded_by {
+                if target == *id {
+                    push_issue(&mut issues, IntegrityIssue::SelfSuperseded { node_id: *id });
+                } else if !self.nodes.contains_key(&target) {
+                    push_issue(
+                        &mut issues,
+                        IntegrityIssue::MissingSupersededTarget {
+                            node_id: *id,
+                            target,
+                        },
+                    );
+                }
+            }
+            if issues.len() >= MAX_INTEGRITY_ISSUES {
+                return issues;
+            }
+        }
+
+        for (source, edges) in &self.outbound {
+            for edge in edges {
+                if !self.nodes.contains_key(&edge.target) {
+                    push_issue(
+                        &mut issues,
+                        IntegrityIssue::MissingEdgeTarget {
+                            source: *source,
+                            target: edge.target,
+                            relation: edge.relation,
+                        },
+                    );
+                }
+                let has_backlink = self.inbound.get(&edge.target).is_some_and(|backlinks| {
+                    backlinks.iter().any(|backlink| {
+                        backlink.source == *source && backlink.relation == edge.relation
+                    })
+                });
+                if !has_backlink {
+                    push_issue(
+                        &mut issues,
+                        IntegrityIssue::MissingBacklink {
+                            source: *source,
+                            target: edge.target,
+                            relation: edge.relation,
+                        },
+                    );
+                }
+            }
+            if issues.len() >= MAX_INTEGRITY_ISSUES {
+                return issues;
+            }
+        }
+
+        for (target, backlinks) in &self.inbound {
+            for backlink in backlinks {
+                let has_edge = self.outbound.get(&backlink.source).is_some_and(|edges| {
+                    edges
+                        .iter()
+                        .any(|edge| edge.target == *target && edge.relation == backlink.relation)
+                });
+                if !has_edge {
+                    push_issue(
+                        &mut issues,
+                        IntegrityIssue::OrphanBacklink {
+                            source: backlink.source,
+                            target: *target,
+                            relation: backlink.relation,
+                        },
+                    );
+                }
+            }
+            if issues.len() >= MAX_INTEGRITY_ISSUES {
+                return issues;
+            }
+        }
+
+        for (tag, bitmap) in &self.tags {
+            for id in bitmap {
+                let present = self
+                    .nodes
+                    .get(&id)
+                    .is_some_and(|node| node.tags.iter().any(|node_tag| node_tag == tag));
+                if !present {
+                    push_issue(
+                        &mut issues,
+                        IntegrityIssue::TagBitmapMismatch {
+                            tag: tag.clone(),
+                            node_id: id,
+                        },
+                    );
+                }
+                if issues.len() >= MAX_INTEGRITY_ISSUES {
+                    return issues;
+                }
+            }
+        }
+
+        for node in self.nodes.values() {
+            for tag in &node.tags {
+                let indexed = self
+                    .tags
+                    .get(tag)
+                    .is_some_and(|bitmap| bitmap.contains(node.id));
+                if !indexed {
+                    push_issue(
+                        &mut issues,
+                        IntegrityIssue::TagBitmapMismatch {
+                            tag: tag.clone(),
+                            node_id: node.id,
+                        },
+                    );
+                }
+            }
+            if issues.len() >= MAX_INTEGRITY_ISSUES {
+                return issues;
+            }
+        }
+
+        for (path, links) in &self.unresolved {
+            for link in links {
+                if !self.nodes.contains_key(&link.source) {
+                    push_issue(
+                        &mut issues,
+                        IntegrityIssue::PendingSourceMissing {
+                            path: path.clone(),
+                            source: link.source,
+                        },
+                    );
+                }
+            }
+        }
+
+        if let Some(max_node_id) = self.nodes.keys().copied().max() {
+            if self.next_id <= max_node_id {
+                push_issue(
+                    &mut issues,
+                    IntegrityIssue::NextIdTooSmall {
+                        next_id: self.next_id,
+                        max_node_id,
+                    },
+                );
+            }
+        }
+
+        issues
+    }
+
     // ------------------------------------------------------------------
     // Read-only accessors
     // ------------------------------------------------------------------
@@ -1082,6 +1373,25 @@ impl MemoryStore {
         }
 
         out
+    }
+}
+
+fn push_issue(issues: &mut Vec<IntegrityIssue>, issue: IntegrityIssue) {
+    if issues.len() < MAX_INTEGRITY_ISSUES {
+        issues.push(issue);
+    }
+}
+
+fn path_under_prefix(path: &str, prefix: Option<&str>) -> bool {
+    match prefix {
+        None | Some("/") => true,
+        Some(prefix) => {
+            let prefix = prefix.trim_end_matches('/');
+            path == prefix
+                || path
+                    .strip_prefix(prefix)
+                    .is_some_and(|rest| rest.starts_with('/'))
+        }
     }
 }
 
@@ -1590,6 +1900,60 @@ mod tests {
             "{rendered}"
         );
         assert!(!rendered.contains("/projects/other/c"), "{rendered}");
+    }
+
+    #[test]
+    fn stats_classify_nodes_and_scope_counts() {
+        let mut store = MemoryStore::new();
+        write(&mut store, "/projects/a/active");
+        write(&mut store, "/projects/a/old");
+        store
+            .write(
+                input("/projects/a/new").with_supersedes("/projects/a/old"),
+                NOW + 1,
+            )
+            .unwrap();
+        let mut short = input("/projects/a/short");
+        short.ttl_tier = Some(TtlTier::Ephemeral);
+        store.write(short, NOW).unwrap();
+
+        let later = NOW + TtlTier::Ephemeral.base_ttl_secs().unwrap() + 2;
+        let stats = store.stats(Some("/projects/a"), later);
+        assert_eq!(stats.total_nodes, 4);
+        assert_eq!(stats.superseded_nodes, 1);
+        assert_eq!(stats.expired_nodes, 1);
+        assert_eq!(stats.active_nodes, 2);
+        assert_eq!(stats.tags, 2);
+        assert_eq!(stats.edges, 1, "the supersedes edge");
+        assert_eq!(stats.pending_links, 0);
+
+        assert_eq!(store.stats(Some("/projects/b"), later).total_nodes, 0);
+        assert_eq!(store.stats(None, later).total_nodes, 4);
+    }
+
+    #[test]
+    fn integrity_is_clean_then_reports_corruption() {
+        let mut store = MemoryStore::new();
+        let id = write(&mut store, "/projects/demo/a").node_id;
+        assert!(store.integrity_issues().is_empty());
+
+        store.nodes.get_mut(&id).unwrap().superseded_by = Some(999);
+        store.tags.get_mut("demo").unwrap().remove(id);
+        store.paths.insert("/ghost".to_string(), 999);
+
+        let issues = store.integrity_issues();
+        assert!(issues.iter().any(|issue| matches!(
+            issue,
+            IntegrityIssue::MissingSupersededTarget { target: 999, .. }
+        )));
+        assert!(issues.iter().any(|issue| matches!(
+            issue,
+            IntegrityIssue::TagBitmapMismatch { tag, .. } if tag == "demo"
+        )));
+        assert!(issues.iter().any(|issue| matches!(
+            issue,
+            IntegrityIssue::DanglingPath { path, .. } if path == "/ghost"
+        )));
     }
 
     #[test]

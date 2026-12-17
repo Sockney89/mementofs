@@ -518,6 +518,27 @@ impl PersistentStore {
     }
 }
 
+/// Read-only recovered state for diagnostics (`doctor`, offline `stats`).
+#[derive(Debug)]
+pub(crate) struct RecoveredStore {
+    pub store: MemoryStore,
+    pub replay: wal::WalReplay,
+}
+
+/// Load the snapshot and replay the WAL without truncating or writing anything.
+pub(crate) fn recover_in_memory(data_dir: &Path) -> Result<RecoveredStore, StorageError> {
+    let snapshot = snapshot::load(&data_dir.join(SNAPSHOT_FILE))?;
+    let mut store = snapshot
+        .as_ref()
+        .map(|state| MemoryStore::from_state(state.store.clone()))
+        .unwrap_or_default();
+    let replay = wal::replay(&data_dir.join(WAL_FILE))?;
+    for record in &replay.records {
+        apply_record(&mut store, record);
+    }
+    Ok(RecoveredStore { store, replay })
+}
+
 fn apply_record(store: &mut MemoryStore, record: &WalRecord) {
     match record {
         WalRecord::UpsertNode {
