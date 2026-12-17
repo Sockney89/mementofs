@@ -77,8 +77,10 @@ mementofs tools [--json] | init | completions <shell>
 mementofs service install|uninstall|restart|status
 mementofs status [--json] | logs [--lines N] [--follow]
 mementofs stats [--prefix PATH] [--json]
-mementofs duplicates [--prefix PATH] [--threshold F] [--json]
+mementofs duplicates [--prefix PATH] [--threshold F] [--clusters] [--json]
+mementofs consolidate <PATH> [--json]
 mementofs audit [--prefix PATH] [--limit N] [--json]
+mementofs reindex [--dry-run] [--embedder local|ollama]
 mementofs export | import | doctor | restore-backup | compact
 ```
 
@@ -131,6 +133,8 @@ This is a guardrail, not an authorization boundary: a same-user process can conn
 ```sh
 mementofs stats --prefix /projects/purchase-rw --json
 mementofs duplicates --threshold 0.8
+mementofs duplicates --clusters
+mementofs consolidate /projects/purchase-rw/overview/project-overview
 mementofs audit --limit 50
 mementofs doctor --json                 # daemon stopped: checks integrity too
 mementofs compact --dry-run
@@ -148,7 +152,7 @@ guidance.
 `SearchEngine` implements the specification's two-stage Layer 2 lookup: a bitmap/tag + path-prefix + expiry/supersede pre-filter, then scoring.
 
 - Lexical: BM25 (`k1 = 1.2`, `b = 0.75`) with field boosts title 3.0, tags 2.5, summary 2.0, body 1.0; raw scores are normalized as `raw / (raw + 1)`.
-- Semantic (optional): an `Embedder` produces vectors that are L2-normalized, quantized to i8 and compared by cosine similarity. A deterministic `MockEmbedder` ships for tests; an Ollama backend is available behind the `ollama` feature.
+- Semantic (optional): an `Embedder` produces vectors that are L2-normalized, quantized to i8 and compared by cosine similarity. A deterministic `MockEmbedder` ships for tests. Backends: `--embedder local` (ONNX via the `local-embed` feature, default model `all-minilm-l6-v2`) or `--embedder ollama` (the `ollama` feature), configured on the daemon with `--embed-model`, `--model-dir` and `--embed-url` (or the matching `MEMENTOFS_*` environment variables). `mementofs reindex` embeds notes written before the backend was enabled.
 - Ranking: `0.45·semantic + 0.35·lexical + 0.20·importance`, or `0.75·lexical + 0.25·importance` when running lexical-only.
 - Results are projected to headers (path, title, summary, tags, TTL, importance, updated_at, edge count) and never include bodies.
 - Lexical scoring walks only the postings of the query terms and keeps a bounded top-K heap; hybrid mode still visits the candidate set to compute cosine similarity.

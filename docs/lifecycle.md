@@ -47,6 +47,21 @@ Review both notes with `memento_read` before acting. The usual outcomes are:
 
 Nothing is merged automatically on purpose.
 
+## Consolidating a cluster
+
+`mementofs duplicates --clusters` groups related notes into connected clusters. To merge one:
+
+1. Pick a member and run `mementofs consolidate <path>` (daemon stopped).
+2. It prints every member's body and a draft: the primary path (highest effective importance),
+   merged tags, the highest TTL tier, a concatenated body (truncated to 1200 characters) and
+   `supersedes_path` for the next member.
+3. Edit the draft, save it as `draft.json`, and apply it:
+   `mementofs call memento_write @draft.json`.
+4. Link or forget the remaining members with `memento_link` / `memento_forget`.
+
+Nothing is merged automatically: the draft is a starting point, and the agent should distill the
+bodies instead of keeping the concatenation.
+
 ## Interpreting `audit`
 
 `audit.log` records tool calls: timestamp, scope, tool, path-like fields and outcome. It never

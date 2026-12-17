@@ -5,6 +5,18 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- Optional local ONNX embeddings via the `local-embed` feature
+  (`--embedder local`, `--embed-model`, `--model-dir`), plus `--embedder ollama`
+  wiring for the existing Ollama backend and `mementofs reindex` to embed
+  memories written before an embedder was enabled. `local-embed` requires
+  Rust 1.88+; the default build still supports 1.85.
+- Duplicate clustering (`mementofs duplicates --clusters`) and
+  `mementofs consolidate <PATH>` merge drafts for agent-driven consolidation.
+
 ## [0.8.0] - 2026-12-17
 
 ### Added
