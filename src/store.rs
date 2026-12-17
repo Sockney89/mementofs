@@ -670,7 +670,7 @@ impl MemoryStore {
         }
 
         let mut registry = RegistryIndex::default();
-        registry.rebuild(store.nodes.values());
+        registry.rebuild_sorted(store.paths.values().filter_map(|id| store.nodes.get(id)));
         store.registry = registry;
         store
     }

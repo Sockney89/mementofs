@@ -116,10 +116,74 @@ impl RegistryIndex {
 
     /// Discard everything and index the given nodes.
     pub fn rebuild<'a>(&mut self, nodes: impl Iterator<Item = &'a MemoryNode>) {
+        let mut sorted: Vec<&MemoryNode> = nodes.collect();
+        sorted.sort_by(|a, b| a.path.cmp(&b.path));
+        self.rebuild_sorted(sorted.into_iter());
+    }
+
+    /// Rebuild from nodes already sorted by path (the store's path map order).
+    ///
+    /// A stack of open directories rolls child aggregates into their parent
+    /// once, instead of incrementing every ancestor for every node.
+    pub fn rebuild_sorted<'a>(&mut self, nodes: impl Iterator<Item = &'a MemoryNode>) {
         *self = Self::default();
+        let mut stack: Vec<(String, DirectoryAggregate)> =
+            vec![(ROOT.to_string(), DirectoryAggregate::default())];
+
         for node in nodes {
-            self.add(node);
+            if node.is_superseded() {
+                continue;
+            }
+            let chain = directory_chain(&node.path);
+            let mut common = 0;
+            while common < stack.len() && common < chain.len() && stack[common].0 == chain[common] {
+                common += 1;
+            }
+            while stack.len() > common {
+                self.close_directory(&mut stack);
+            }
+            for directory in &chain[common..] {
+                stack.push((directory.clone(), DirectoryAggregate::default()));
+            }
+
+            if let Some((_, leaf)) = stack.last_mut() {
+                leaf.count += 1;
+                leaf.max_updated = leaf.max_updated.max(node.updated_at);
+                for tag in &node.tags {
+                    *leaf.tags.entry(tag.clone()).or_default() += 1;
+                }
+            }
+            if let Some(expires) = node.expires_at {
+                self.expiries.entry(expires).or_default().push(node.id);
+            }
+            self.indexed.insert(node.id);
         }
+
+        while stack.len() > 1 {
+            self.close_directory(&mut stack);
+        }
+        if let Some((path, aggregate)) = stack.pop() {
+            self.directories.insert(path, aggregate);
+        }
+    }
+
+    /// Pop the deepest open directory and merge it into its parent.
+    fn close_directory(&mut self, stack: &mut Vec<(String, DirectoryAggregate)>) {
+        let Some((path, aggregate)) = stack.pop() else {
+            return;
+        };
+        if let Some((parent_path, parent)) = stack.last_mut() {
+            parent.count += aggregate.count;
+            parent.max_updated = parent.max_updated.max(aggregate.max_updated);
+            for (tag, count) in &aggregate.tags {
+                *parent.tags.entry(tag.clone()).or_default() += count;
+            }
+            self.children
+                .entry(parent_path.clone())
+                .or_default()
+                .insert(path.clone());
+        }
+        self.directories.insert(path, aggregate);
     }
 
     /// Insert a node. Superseded nodes are not indexed.
@@ -556,6 +620,37 @@ mod tests {
         store.read(std::slice::from_ref(&path), NOW + 1_000);
 
         assert_eq!(store.overview(None, 30, original + 1).total_nodes, 1);
+    }
+
+    #[test]
+    fn bulk_rebuild_matches_incremental() {
+        let mut store = MemoryStore::new();
+        for i in 0..80 {
+            let path = format!("/projects/p{}/t{}/n{i}", i % 5, i % 7);
+            let tags = [format!("tag{}", i % 3), "common".to_string()];
+            let tag_refs: Vec<&str> = tags.iter().map(String::as_str).collect();
+            write(&mut store, &path, &tag_refs, TtlTier::Sprint);
+        }
+
+        let mut incremental = RegistryIndex::default();
+        for node in store.iter_nodes() {
+            incremental.add(node);
+        }
+        let mut bulk = RegistryIndex::default();
+        bulk.rebuild(store.iter_nodes());
+
+        assert_eq!(bulk.len(), incremental.len());
+        for prefix in [
+            None,
+            Some("/projects"),
+            Some("/projects/p1"),
+            Some("/projects/p1/t1"),
+        ] {
+            assert_eq!(
+                bulk.overview(store.node_map(), prefix, 30, NOW),
+                incremental.overview(store.node_map(), prefix, 30, NOW)
+            );
+        }
     }
 
     #[test]
