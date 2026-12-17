@@ -95,7 +95,8 @@ pub enum SyncPolicy {
 
 /// Append-only WAL writer.
 pub struct WalWriter {
-    writer: BufWriter<File>,
+    path: PathBuf,
+    writer: Option<BufWriter<File>>,
     bytes: u64,
     records: u64,
     #[cfg(test)]
@@ -121,7 +122,8 @@ impl WalWriter {
         file.seek(SeekFrom::End(0))?;
         let bytes = file.metadata()?.len();
         Ok(Self {
-            writer: BufWriter::new(file),
+            path,
+            writer: Some(BufWriter::new(file)),
             bytes,
             records: 0,
             #[cfg(test)]
@@ -151,11 +153,12 @@ impl WalWriter {
         header[..4].copy_from_slice(&checksum(&payload).to_le_bytes());
         header[4..].copy_from_slice(&len.to_le_bytes());
 
-        self.writer.write_all(&header)?;
-        self.writer.write_all(&payload)?;
-        self.writer.flush()?;
+        let writer = self.writer.as_mut().expect("WAL writer is open");
+        writer.write_all(&header)?;
+        writer.write_all(&payload)?;
+        writer.flush()?;
         if sync == SyncPolicy::Always {
-            self.writer.get_ref().sync_data()?;
+            writer.get_ref().sync_data()?;
         }
 
         self.bytes += FRAME_HEADER_LEN + payload.len() as u64;
@@ -165,8 +168,9 @@ impl WalWriter {
 
     /// Flush buffered bytes and fsync the file.
     pub fn sync(&mut self) -> Result<(), StorageError> {
-        self.writer.flush()?;
-        self.writer.get_ref().sync_data()?;
+        let writer = self.writer.as_mut().expect("WAL writer is open");
+        writer.flush()?;
+        writer.get_ref().sync_data()?;
         Ok(())
     }
 
@@ -189,8 +193,9 @@ impl WalWriter {
 
     /// Truncate the WAL and rewrite its header (used after a snapshot).
     pub fn reset(&mut self) -> Result<(), StorageError> {
-        self.writer.flush()?;
-        let file = self.writer.get_mut();
+        let writer = self.writer.as_mut().expect("WAL writer is open");
+        writer.flush()?;
+        let file = writer.get_mut();
         file.set_len(0)?;
         file.seek(SeekFrom::Start(0))?;
         file.write_all(WAL_MAGIC)?;
@@ -198,6 +203,44 @@ impl WalWriter {
         file.sync_data()?;
         self.bytes = WAL_HEADER_LEN;
         self.records = 0;
+        Ok(())
+    }
+
+    /// Drop records before `offset` by atomically rewriting the WAL.
+    ///
+    /// The suffix after `offset` is preserved. The caller must ensure no
+    /// appends can interleave (the store lock is held).
+    pub fn checkpoint(&mut self, offset: u64) -> Result<(), StorageError> {
+        let mut writer = self.writer.take().expect("WAL writer is open");
+        writer.flush()?;
+        // Release the handle so the atomic rename works on Windows too.
+        drop(writer);
+
+        let offset = offset.clamp(WAL_HEADER_LEN, self.bytes);
+        let result = self.rewrite_from(offset);
+
+        // Reopen whatever is at the path now (the old file on failure).
+        let mut file = OpenOptions::new().read(true).write(true).open(&self.path)?;
+        file.seek(SeekFrom::End(0))?;
+        self.bytes = file.metadata()?.len();
+        self.records = 0;
+        self.writer = Some(BufWriter::new(file));
+        result
+    }
+
+    fn rewrite_from(&self, offset: u64) -> Result<(), StorageError> {
+        let tmp = self.path.with_extension("log.checkpoint");
+        {
+            let mut source = File::open(&self.path)?;
+            source.seek(SeekFrom::Start(offset))?;
+            let mut target = BufWriter::new(File::create(&tmp)?);
+            target.write_all(WAL_MAGIC)?;
+            target.write_all(&FORMAT_VERSION.to_le_bytes())?;
+            io::copy(&mut source, &mut target)?;
+            target.flush()?;
+            target.get_ref().sync_all()?;
+        }
+        std::fs::rename(&tmp, &self.path)?;
         Ok(())
     }
 }
@@ -536,6 +579,57 @@ mod tests {
         assert!(replayed.records.is_empty());
         assert_eq!(replayed.valid_offset, WAL_HEADER_LEN);
         assert_eq!(replayed.file_len, WAL_HEADER_LEN);
+    }
+
+    #[test]
+    fn checkpoint_keeps_the_suffix_and_the_writer_usable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wal.log");
+        let first = frame(vec![WalRecord::DeleteNode {
+            id: 1,
+            timestamp: 1,
+        }]);
+        let second = frame(vec![WalRecord::DeleteNode {
+            id: 2,
+            timestamp: 2,
+        }]);
+        let third = frame(vec![WalRecord::DeleteNode {
+            id: 3,
+            timestamp: 3,
+        }]);
+
+        let mut writer = WalWriter::open(&path).unwrap();
+        append(&mut writer, &first);
+        let offset = writer.bytes();
+        append(&mut writer, &second);
+        writer.checkpoint(offset).unwrap();
+        writer.sync().unwrap();
+
+        let after_checkpoint = replay(&path).unwrap();
+        assert_eq!(after_checkpoint.records, second.records);
+        assert_eq!(after_checkpoint.valid_offset, after_checkpoint.file_len);
+
+        append(&mut writer, &third);
+        writer.sync().unwrap();
+        assert_eq!(replay(&path).unwrap().records.len(), 2);
+    }
+
+    #[test]
+    fn checkpoint_at_the_end_resets_to_a_fresh_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wal.log");
+        let mut writer = WalWriter::open(&path).unwrap();
+        append(
+            &mut writer,
+            &frame(vec![WalRecord::DeleteNode {
+                id: 1,
+                timestamp: 1,
+            }]),
+        );
+        let offset = writer.bytes();
+        writer.checkpoint(offset).unwrap();
+        assert_eq!(writer.bytes(), WAL_HEADER_LEN);
+        assert!(replay(&path).unwrap().records.is_empty());
     }
 
     #[test]

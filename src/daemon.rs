@@ -115,7 +115,10 @@ pub async fn run(data_dir: PathBuf, log_file: Option<PathBuf>) -> Result<(), Box
     let endpoint = Endpoint::for_data_dir(&data_dir);
     let mut listener = IpcListener::bind(&endpoint).await?;
     logging::init_audit(&data_dir.join("audit.log"))?;
-    let (store, report) = PersistentStore::open(StorageConfig::new(&data_dir))?;
+    let mut config = StorageConfig::new(&data_dir);
+    // The daemon compacts in the background instead of inside requests.
+    config.auto_compact = false;
+    let (store, report) = PersistentStore::open(config)?;
     logging::log(format!(
         "mementofs daemon: listening on {} (snapshot: {}, replayed records: {}, truncated: {} bytes)",
         endpoint.describe(),
@@ -447,6 +450,11 @@ where
                     "memory store is poisoned after a storage failure",
                 ));
             }
+            // Only the daemon compacts in the background; standalone keeps the
+            // inline path from PersistentStore.
+            if shutdown.is_some() && audit.is_some() {
+                spawn_compaction_if_due(&shared, crate::unix_now());
+            }
         }
     }
 
@@ -505,6 +513,23 @@ fn audit_paths(tool: &str, arguments: &Value) -> Vec<String> {
         _ => {}
     }
     paths
+}
+
+/// Kick off a background compaction when thresholds are crossed.
+fn spawn_compaction_if_due(shared: &SharedStore, now: i64) {
+    if !shared.lock().compaction_due() {
+        return;
+    }
+    let shared = shared.clone();
+    tokio::task::spawn_blocking(move || {
+        let job = { shared.lock().prepare_compaction(now) };
+        let Some(job) = job else {
+            return;
+        };
+        let result = job.write();
+        let mut store = shared.lock();
+        let _ = store.finish_compaction(job, result);
+    });
 }
 
 async fn wait_for_shutdown_signal() {

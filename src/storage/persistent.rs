@@ -7,13 +7,14 @@ use crate::contract::{WriteInput, validate};
 use crate::index::registry::Overview;
 use crate::index::search::{SearchEngine, SearchError, SearchHit, SearchQuery};
 use crate::index::vector::{EmbedError, Embedder};
+use crate::logging;
 use crate::model::{EdgeRelation, NodeId};
 use crate::scope::Scope;
 use crate::store::{MemoryStore, ReadOutcome, StoreError, StoreState, WriteError, WriteReceipt};
 
-use super::snapshot::{self, SnapshotState};
+use super::snapshot;
 use super::wal::{self, SyncPolicy, WalFrame, WalRecord, WalWriter};
-use super::{FORMAT_VERSION, RecoveryReport, SNAPSHOT_FILE, StorageError, WAL_FILE};
+use super::{RecoveryReport, SNAPSHOT_FILE, StorageError, WAL_FILE};
 
 /// Tuning for the persistence layer.
 #[derive(Debug, Clone)]
@@ -35,6 +36,9 @@ pub struct StorageConfig {
     pub max_nodes: Option<u64>,
     /// Optional cap on WAL bytes before a compaction is forced / writes rejected.
     pub max_wal_bytes: Option<u64>,
+    /// Compact inline after mutations (library/standalone). The daemon turns
+    /// this off and compacts in the background instead.
+    pub auto_compact: bool,
 }
 
 impl StorageConfig {
@@ -49,6 +53,7 @@ impl StorageConfig {
             snapshot_backups: 2,
             max_nodes: None,
             max_wal_bytes: None,
+            auto_compact: true,
         }
     }
 }
@@ -59,6 +64,40 @@ pub struct SnapshotReport {
     pub records_compacted: u64,
     pub wal_bytes_before: u64,
     pub nodes_purged: usize,
+}
+
+/// Frozen state for one background compaction.
+///
+/// Built under the store lock (cheap clone), written outside it (slow), then
+/// committed under the lock again with a WAL checkpoint.
+pub struct CompactionJob {
+    snapshot_path: PathBuf,
+    staging_path: PathBuf,
+    state: StoreState,
+    vectors: Vec<(NodeId, Vec<i8>)>,
+    saved_at: i64,
+    wal_offset: u64,
+    records_at_offset: u64,
+    nodes_purged: usize,
+    backups: usize,
+    generation: u64,
+}
+
+impl CompactionJob {
+    /// Encode and write the staged snapshot. Safe outside the store lock.
+    pub fn write(&self) -> Result<(), StorageError> {
+        snapshot::save_state(
+            &self.staging_path,
+            &self.state,
+            &self.vectors,
+            self.saved_at,
+        )
+    }
+
+    /// WAL offset captured when the job was prepared.
+    pub fn wal_offset(&self) -> u64 {
+        self.wal_offset
+    }
 }
 
 /// A failed persistent operation.
@@ -96,6 +135,10 @@ pub struct PersistentStore {
     /// Set after a storage failure: the in-memory state can no longer be
     /// trusted to match the WAL, so every operation must fail until restart.
     poisoned: Option<String>,
+    /// A background compaction is in flight.
+    compacting: bool,
+    /// Incremented on every installed snapshot; stale compaction jobs are discarded.
+    snapshot_generation: u64,
 }
 
 impl PersistentStore {
@@ -126,8 +169,14 @@ impl PersistentStore {
 
         let snapshot_path = config.data_dir.join(SNAPSHOT_FILE);
         let wal_path = config.data_dir.join(WAL_FILE);
+        let profiling = std::env::var("MEMENTOFS_PROFILE_OPEN").ok().as_deref() == Some("1");
+        let total_start = std::time::Instant::now();
 
+        let stage = std::time::Instant::now();
         let snapshot = snapshot::load(&snapshot_path)?;
+        let snapshot_load = stage.elapsed();
+
+        let stage = std::time::Instant::now();
         let mut store = snapshot
             .as_ref()
             .map(|state| MemoryStore::from_state(state.store.clone()))
@@ -136,7 +185,9 @@ impl PersistentStore {
             .as_ref()
             .map(|state| state.vectors.iter().cloned().collect())
             .unwrap_or_default();
+        let from_state = stage.elapsed();
 
+        let stage = std::time::Instant::now();
         let replay = wal::replay(&wal_path)?;
         if replay.file_len > replay.valid_offset {
             let file = std::fs::OpenOptions::new().write(true).open(&wal_path)?;
@@ -146,9 +197,21 @@ impl PersistentStore {
             apply_record(&mut store, record);
             apply_vector_record(&mut vectors, record);
         }
+        let wal_replay = stage.elapsed();
 
+        let stage = std::time::Instant::now();
         let mut search = SearchEngine::new(embedder);
         search.rebuild(&store, vectors.into_iter().collect());
+        let search_rebuild = stage.elapsed();
+
+        if profiling {
+            eprintln!(
+                "mementofs open profile: snapshot_load={snapshot_load:?} from_state={from_state:?} \
+                 wal_replay={wal_replay:?} search_rebuild={search_rebuild:?} total={:?} nodes={}",
+                total_start.elapsed(),
+                store.len()
+            );
+        }
 
         let wal = WalWriter::open(&wal_path)?;
         let report = RecoveryReport {
@@ -168,6 +231,8 @@ impl PersistentStore {
                 pending_touches: Vec::new(),
                 records_since_snapshot,
                 poisoned: None,
+                compacting: false,
+                snapshot_generation: 0,
             },
             report,
         ))
@@ -323,7 +388,9 @@ impl PersistentStore {
         }
 
         self.append(WalFrame::new(records))?;
-        self.maybe_compact(now)?;
+        if self.config.auto_compact {
+            self.maybe_compact(now)?;
+        }
         Ok(receipt)
     }
 
@@ -402,7 +469,9 @@ impl PersistentStore {
                 }
             };
             self.append(WalFrame::new(vec![record]))?;
-            self.maybe_compact(now)?;
+            if self.config.auto_compact {
+                self.maybe_compact(now)?;
+            }
         }
         Ok(changed)
     }
@@ -423,7 +492,9 @@ impl PersistentStore {
             id,
             timestamp: now,
         }]))?;
-        self.maybe_compact(now)?;
+        if self.config.auto_compact {
+            self.maybe_compact(now)?;
+        }
         Ok(())
     }
 
@@ -449,19 +520,16 @@ impl PersistentStore {
             let nodes_purged = self.store.purge_expired(now, self.config.expiry_grace_secs);
             let wal_bytes_before = self.wal.bytes();
             let records_compacted = self.records_since_snapshot;
-            let state = SnapshotState {
-                format_version: FORMAT_VERSION,
-                saved_at: now,
-                store: self.store.export_state(),
-                vectors: self.search.vector_state(),
-            };
-            snapshot::save(
+            snapshot::save_store(
                 &self.config.data_dir.join(SNAPSHOT_FILE),
-                &state,
+                &self.store,
+                &self.search.vector_state(),
+                now,
                 self.config.snapshot_backups,
             )?;
             self.wal.reset()?;
             self.records_since_snapshot = 0;
+            self.snapshot_generation += 1;
             Ok(SnapshotReport {
                 records_compacted,
                 wal_bytes_before,
@@ -480,8 +548,9 @@ impl PersistentStore {
 
     /// Compact when the configured size or record threshold is crossed.
     ///
-    /// Compaction currently runs inline; moving it to a background task is
-    /// future work.
+    /// Inline variant for library and standalone use. The daemon disables
+    /// `auto_compact` and uses [`Self::prepare_compaction`] /
+    /// [`Self::finish_compaction`] in a background task instead.
     pub fn maybe_compact(&mut self, now: i64) -> Result<Option<SnapshotReport>, PersistentError> {
         if self.wal.bytes() > self.config.snapshot_bytes_threshold
             || self.records_since_snapshot > self.config.snapshot_record_threshold
@@ -489,6 +558,80 @@ impl PersistentStore {
             self.snapshot(now).map(Some)
         } else {
             Ok(None)
+        }
+    }
+
+    /// Whether a compaction threshold has been crossed and none is running.
+    pub fn compaction_due(&self) -> bool {
+        !self.compacting
+            && self.poisoned.is_none()
+            && (self.wal.bytes() > self.config.snapshot_bytes_threshold
+                || self.records_since_snapshot > self.config.snapshot_record_threshold)
+    }
+
+    /// Freeze state for a background compaction (single-flight).
+    pub fn prepare_compaction(&mut self, now: i64) -> Option<CompactionJob> {
+        if !self.compaction_due() {
+            return None;
+        }
+        self.compacting = true;
+        let nodes_purged = self.store.purge_expired(now, self.config.expiry_grace_secs);
+        Some(CompactionJob {
+            snapshot_path: self.config.data_dir.join(SNAPSHOT_FILE),
+            staging_path: self.config.data_dir.join("snapshot.bin.pending"),
+            state: self.store.export_state(),
+            vectors: self.search.vector_state(),
+            saved_at: now,
+            wal_offset: self.wal.bytes(),
+            records_at_offset: self.records_since_snapshot,
+            nodes_purged,
+            backups: self.config.snapshot_backups,
+            generation: self.snapshot_generation,
+        })
+    }
+
+    /// Commit a finished background compaction and checkpoint the WAL.
+    ///
+    /// Records appended after the job was prepared are preserved.
+    pub fn finish_compaction(
+        &mut self,
+        job: CompactionJob,
+        result: Result<(), StorageError>,
+    ) -> Result<Option<SnapshotReport>, PersistentError> {
+        self.compacting = false;
+        if let Err(error) = result {
+            logging::log(format!("mementofs compaction failed: {error}"));
+            return Err(error.into());
+        }
+
+        // A newer snapshot (e.g. from shutdown) wins; never overwrite it.
+        if job.generation != self.snapshot_generation {
+            let _ = std::fs::remove_file(&job.staging_path);
+            logging::log("mementofs compaction discarded: a newer snapshot was written");
+            return Ok(None);
+        }
+        if let Err(error) = snapshot::install(&job.staging_path, &job.snapshot_path, job.backups) {
+            self.poison(&error);
+            return Err(error.into());
+        }
+        self.snapshot_generation += 1;
+
+        let wal_bytes_before = self.wal.bytes();
+        match self.wal.checkpoint(job.wal_offset) {
+            Ok(()) => {
+                self.records_since_snapshot = self
+                    .records_since_snapshot
+                    .saturating_sub(job.records_at_offset);
+                Ok(Some(SnapshotReport {
+                    records_compacted: job.records_at_offset,
+                    wal_bytes_before,
+                    nodes_purged: job.nodes_purged,
+                }))
+            }
+            Err(error) => {
+                self.poison(&error);
+                Err(error.into())
+            }
         }
     }
 
@@ -644,6 +787,58 @@ mod tests {
 
         // Updating an existing path is still allowed at the limit.
         store.write(input("/projects/demo/a"), 3).unwrap();
+    }
+
+    #[test]
+    fn background_compaction_preserves_writes_after_the_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = StorageConfig::new(dir.path());
+        config.snapshot_record_threshold = 0;
+        config.auto_compact = false;
+        let (mut store, _) = PersistentStore::open(config.clone()).unwrap();
+
+        store.write(input("/projects/demo/a"), 1).unwrap();
+        let job = store.prepare_compaction(2).expect("compaction due");
+        assert!(store.prepare_compaction(2).is_none(), "single flight");
+
+        store.write(input("/projects/demo/b"), 3).unwrap();
+        job.write().unwrap();
+        let report = store.finish_compaction(job, Ok(())).unwrap().unwrap();
+        assert_eq!(report.records_compacted, 1);
+
+        let replay =
+            crate::storage::wal::replay(&dir.path().join(crate::storage::WAL_FILE)).unwrap();
+        assert_eq!(
+            replay.records.len(),
+            1,
+            "only the post-checkpoint write remains"
+        );
+
+        drop(store);
+        let (store, _) = PersistentStore::open(config).unwrap();
+        assert_eq!(store.store().len(), 2);
+    }
+
+    #[test]
+    fn stale_compaction_does_not_overwrite_a_newer_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = StorageConfig::new(dir.path());
+        config.snapshot_record_threshold = 0;
+        config.auto_compact = false;
+        let (mut store, _) = PersistentStore::open(config.clone()).unwrap();
+
+        store.write(input("/projects/demo/a"), 1).unwrap();
+        let job = store.prepare_compaction(2).expect("compaction due");
+        store.write(input("/projects/demo/b"), 3).unwrap();
+
+        // A newer snapshot (e.g. shutdown) lands while the job is encoding.
+        store.snapshot(4).unwrap();
+        job.write().unwrap();
+        assert!(store.finish_compaction(job, Ok(())).unwrap().is_none());
+
+        drop(store);
+        let (store, _) = PersistentStore::open(config).unwrap();
+        assert_eq!(store.store().len(), 2);
     }
 
     #[test]
