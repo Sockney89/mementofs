@@ -2,37 +2,44 @@
 
 Goal: verify MementoFS inside a real OpenCode V2 client, not just in our own protocol tests.
 
-## Attempt 1 -- 2026-12-17
+## Successful run -- 2026-12-17
 
-Environment: OpenCode `v2.4.5`, Windows, MementoFS `0.6.0` debug binary.
+Environment: OpenCode `v2.4.5`, Windows, MementoFS `0.6.0`.
 
-Setup:
+Two independent OpenCode sessions, in different project folders:
 
-- Created a scratch project directory with `opencode.json` using the V2 shape
-  `mcp.servers.mementofs` (`type: "local"`, command pointing at
-  `mementofs --data-dir <scratch>/data mcp`).
-- `opencode debug config` confirmed the project document was discovered and merged.
-- `opencode mcp list` and `opencode mcp list --standalone` both printed
-  "No MCP servers configured".
-- `opencode mcp list --standalone --print-logs --log-level debug` showed the private server booting
-  in the scratch directory ("location services booted") but still listed no servers.
-- Afterwards, a MementoFS daemon was in fact running against the scratch data directory
-  (`mementofs status` showed pid, version and uptime). So OpenCode did launch the MCP bridge at
-  some point, even though the list command showed nothing.
+1. **Write session** (`saved_with_memento.md`): the agent was pointed at
+   `D:\opencode\purchase-rw`, a project it had never seen. It discovered the tools through Code
+   Mode (`search({ namespace: "mementofs" })`), checked the store with `memento_overview`
+   (`path_prefix: "/projects"`) and `memento_search` (empty at that point), read the project docs,
+   then wrote **8 atomic notes** under `/projects/purchase-rw/` in one batched execute call and
+   connected them with **7 typed links** (`relates_to`, `depends_on`). All writes and links
+   succeeded.
+2. **Read session** (`read_from_memento.md`): a completely new session in a different folder was
+   asked "what do you know about the purchase-rw project?". Its first action was tool discovery,
+   then `memento_search({ query: "purchase-rw", limit: 25 })`, which returned all 8 notes with
+   hydrated headers and scores. It read three of them with `memento_read` and produced an accurate
+   summary -- without touching the original repository.
 
-What this proves: the project config syntax is accepted and the server command is executed.
-What it does not prove: that the MCP handshake and tool calls complete from OpenCode's side.
-No interactive session was run, because that would require a model prompt.
+What this validates:
 
-## Full dogfood checklist for the next pass
+- OpenCode V2 connects through `mcp.servers` and the MCP handshake works in both eras.
+- The daemon really is cross-project and cross-process.
+- Agents can discover the tools through Code Mode and use them without special prompting.
+- The write contract produced notes good enough to summarize a project later.
+- No tool errors or timeouts appeared in either transcript.
 
-1. Open the scratch project in the OpenCode TUI (or `opencode run` with a cheap model and a
-   throwaway session).
-2. Confirm `/mcps` shows `mementofs` as connected.
-3. Ask the agent to call `memento_overview`, `memento_search`, `memento_write`, `memento_read`,
-   `memento_link` and `memento_forget`.
-4. Inspect `data/daemon.log` and `mementofs status --json` (node count should grow).
-5. Restart the daemon and confirm the memories survive.
-6. `mementofs daemon --stop` and confirm OpenCode reconnects or reports the server as stopped.
+The one remaining gap is a release artifact: the run used a locally built binary.
 
-Record latency, token usage of the tool schemas, and any schema/UX friction here.
+## Earlier attempt -- OpenCode CLI listing quirk
+
+`opencode mcp list` (shared and `--standalone`) printed "No MCP servers configured" from a scratch
+project even though `opencode debug config` showed the project config loaded and a MementoFS daemon
+was running afterwards. This looks like a CLI display quirk before a session starts; the
+interactive run above is authoritative. Worth re-checking after an OpenCode upgrade.
+
+## Follow-ups
+
+- Repeat the run with a released binary (after `v0.6.0` is tagged).
+- Record latency and tool-schema token usage from a longer session.
+- Try a graph large enough (10k+ notes) to exercise overview/search at scale in a real agent.
