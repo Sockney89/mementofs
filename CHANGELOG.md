@@ -20,8 +20,12 @@ and the project adheres to [Semantic Versioning](https://semver.org/).
 - Snapshots stream directly to disk in the existing v2 layout instead of cloning the whole
   state and encoding it into one large buffer; backup rotation uses hard links when supported.
 - The BM25 index rebuild tokenizes nodes in parallel.
+- BM25 postings are sharded across threads for rebuild; IDF and field averages remain global, so
+  sharding does not change ranking.
 - The directory/tag registry no longer mirrors each node's path and tags and no longer stores
   a timestamp map per directory, cutting tracked memory per node substantially.
+- The registry rebuilds from sorted paths with a rollup pass instead of updating every ancestor
+  per node.
 
 ### Fixed
 

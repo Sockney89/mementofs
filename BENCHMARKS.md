@@ -77,32 +77,32 @@ is an estimate, not a measurement.
 The specification's 5 ms round-trip target is met at p95 in both cases. This is a single-machine
 measurement, not a guarantee.
 
-## Scale (0.7 baseline -> 0.8 working tree)
+## Scale (latest working tree)
 
 Full context and decisions: [`docs/scale-decision.md`](docs/scale-decision.md). Realistic corpus,
-Windows, 16 GiB, release, medians.
+Windows, 16 GiB, release, medians. Figures vary by 10-70% between runs on a shared machine.
 
-| Metric | 100k (0.7) | 100k (0.8) | 1M (0.7) | 1M (0.8) |
-|---|---:|---:|---:|---:|
-| Tracked memory | 143 MB | 102 MB | 1.41 GB | 1.00 GB |
-| Process RSS | 246 MB | 182 MB | 2.71 GB | 1.98 GB |
-| Overview (root) | 85 us | ~85 us | 85 us | 83 us |
-| Search, rare term | 0.21 ms | 0.15 ms | 0.73 ms | 0.74 ms |
-| Search, common term | 130 ms | 150 ms | ~1.5-2.0 s | ~1.9 s |
-| Snapshot | 626 ms | 1.3 s | 73.6 s | 11-41 s* |
-| Reopen | 4.3 s | 3.3 s | 55.5 s | ~42.5 s |
+| Metric | 100k | 1M |
+|---|---:|---:|
+| Tracked memory | 102 MB | 1.00 GB |
+| Process RSS | 182 MB | 1.98 GB |
+| Overview (root) | ~85-110 us | ~85-150 us |
+| Search, rare term | 0.17 ms | 0.74 ms |
+| Search, common term | 153 ms | ~1.5-2.8 s |
+| Snapshot | 1.2 s | 11-38 s* |
+| Reopen | 1.3 s | 22.6 s |
 
-10k was not re-run after 0.8; the 0.7 figures were 17 MB tracked, 43 MB RSS, 96 us overview,
-0.09 ms rare search, 12.4 ms common search, 52 ms snapshot, 444 ms reopen.
+For comparison, the 0.7 baseline was 143 MB/1.41 GB tracked, 246 MB/2.71 GB RSS, 4.3 s/55.5 s
+reopen and 0.63 s/73.6 s snapshot at 100k/1M.
+
+\* Snapshot variance is high because the 1M runs shared the machine with other work. The current
+encoder streams the payload and never holds two 386 MB copies.
+
+The 1M open profile after the startup work: snapshot load 1.9 s, state rebuild 8.9 s, BM25 rebuild
+9.7 s, WAL replay 0.4 ms. Reopen improved from 55.5 s to 22.6 s (-59%), but the <10 s target is
+not met; a lazy or persisted index is the next lever. Memory per node is 1004 B at 1M (-29% vs
+0.7), overview is flat, and common-term search remains the other open problem.
 
 The adversarial 100k corpus (8 tags, deep paths, every node matching the query) measured 3775 B/node
-and 223 ms per common-term search in 0.7; it was not re-run after 0.8.
-
-\* Snapshot variance is high because both 1M runs shared the machine with other work. The 0.8 code
-streams the payload and never holds two 386 MB copies; the 100k foreground number (1.3 s vs 0.63 s)
-shows the streaming encoder is somewhat slower in CPU but far smaller in peak memory.
-
-0.8 notes: memory per node fell ~29% (1409 -> 1004 B/node at 1M); overview is flat; reopen improved
-~23%, still dominated by BM25 rebuild (27.9 s of 43.2 s at 1M). Startup remains above the 10 s
-target.
+and 223 ms per common-term search before the registry refactor; it was not re-run afterwards.
 

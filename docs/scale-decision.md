@@ -104,3 +104,22 @@ Reassessment:
 - **Background compaction** is implemented and tested, including the stale-job/snapshot-generation
   guard.
 
+## 0.9 outcome (startup: sharded index and bulk rebuild)
+
+Implemented:
+
+- Borrowed (`Cow`) tokenizer tokens; posting keys are allocated only for new terms.
+- BM25 postings sharded by node id across rayon threads, with IDF and field averages computed
+  globally (a sharded-vs-single-shard equality test guards ranking).
+- Registry rebuild from sorted paths with a rollup stack: tags merge once per directory instead of
+  once per node per ancestor.
+
+Re-measured at 1M: **reopen 22.6 s** (0.8 ~42.5 s, 0.7 55.5 s). Open profile: snapshot load 1.9 s,
+state rebuild 8.9 s, BM25 rebuild 9.7 s, WAL replay 0.4 ms. At 100k, reopen is 1.3 s (0.7: 4.3 s).
+Memory is unchanged at 1004 B/node and 1.98 GB RSS.
+
+The <10 s target is **not met**. The remaining gap is roughly 12 s. The next step is a lazy
+background index (preferred) or a persisted index; if lazy alone is not enough, the state rebuild
+(path/tag/edge maps) needs another pass.
+
+
