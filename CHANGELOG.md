@@ -1,0 +1,46 @@
+# Changelog
+
+All notable changes to this project are documented here.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and the project adheres to [Semantic Versioning](https://semver.org/).
+
+## [0.6.0] - Unreleased
+
+First tagged release. It includes the work of milestones 1-6.
+
+### Added
+
+- Virtual path tree with atomic memory nodes, typed edges, wikilinks,
+  forward-link resolution, superseding, TTL tiers and sliding expiry.
+- Two-tier discovery and search: incremental directory/tag registry, BM25,
+  optional i8 vector index, hybrid ranking and header-only projection.
+- Durable storage: CRC-framed WAL, atomic snapshots with rotating backups,
+  torn-tail recovery, batched touch flushing and compaction.
+- Shared daemon over local IPC (Unix domain socket or Windows named pipe),
+  with exclusive data-directory locking, discovery metadata and graceful
+  shutdown.
+- MCP server speaking both the legacy `initialize` handshake and the stateless
+  `2026-07-28` revision (`server/discover`, per-request `_meta`, `resultType`).
+- Six tools: `memento_overview`, `memento_search`, `memento_read`,
+  `memento_write`, `memento_link`, `memento_forget`.
+- CLI: `daemon`, `mcp`, `call`, `status`, `tools`, `init`, `completions`,
+  `service`, `export`, `import`, `doctor`, `restore-backup`, `compact`, and
+  friendly memory verbs.
+- Data protection: poisoned-store safety after storage failures, optional
+  node/WAL limits, portable JSONL export/import and passphrase-encrypted
+  archives (Argon2id + XChaCha20-Poly1305).
+- Optional per-user background service installation (systemd user unit,
+  launchd agent, Windows logon task).
+- Benchmarks for the store, search and persistence paths, plus an IPC latency
+  harness and a memory-footprint harness.
+
+### Security
+
+- Local endpoints are restricted by OS permissions; Unix peers are checked by
+  uid and Windows pipe clients by user SID.
+- Same-user processes remain inside the trust boundary. The live data
+  directory is not encrypted at rest; encrypted exports are available for
+  copies that leave the machine.
+
+[0.6.0]: https://github.com/Sockney89/mementofs/releases/tag/v0.6.0
