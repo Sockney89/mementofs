@@ -1,0 +1,96 @@
+# Memory lifecycle
+
+MementoFS memories accumulate. TTL tiers expire short-lived notes automatically, superseded
+nodes are hidden, and compaction can purge what is no longer wanted -- but nothing is deleted
+behind your back. These commands keep the graph healthy.
+
+## A monthly checkup
+
+```sh
+mementofs stats --json                 # what is in the graph
+mementofs duplicates --threshold 0.8    # redundant notes
+mementofs audit --limit 50              # what agents actually called
+mementofs daemon --stop
+mementofs doctor --json                # file + graph integrity
+mementofs compact --dry-run            # what a compaction would purge
+mementofs compact --purge-expired
+mementofs daemon                       # start it again if you want it
+```
+
+`stats` works while the daemon runs; `duplicates`, `doctor` and `compact` take the
+data-directory lock and need it stopped.
+
+## Interpreting `stats`
+
+- `active`: neither expired nor superseded -- what agents can normally use.
+- `expired`: TTL elapsed; hidden from search and reads, removed on compaction after the grace
+  period.
+- `superseded`: replaced by a newer note; hidden unless `include_superseded` is requested.
+- A node can be both expired and superseded; the counts overlap.
+- `edges` counts outbound edges of nodes under the prefix, `pending_links` unresolved target
+  paths under it.
+- Tags are unique tag names, not occurrences.
+
+## Interpreting `duplicates`
+
+Pairs come from header tokens (`title + summary + tags`), never bodies.
+
+- `identical`: the token sets match exactly.
+- `similar`: Jaccard similarity at or above the threshold.
+
+Review both notes with `memento_read` before acting. The usual outcomes are:
+
+- merge into one better note and `memento_write` it with `supersedes_path` pointing at one of
+  them,
+- keep both because they describe different aspects,
+- `memento_forget` the weaker one if it is scratch.
+
+Nothing is merged automatically on purpose.
+
+## Interpreting `audit`
+
+`audit.log` records tool calls: timestamp, scope, tool, path-like fields and outcome. It never
+records bodies or summaries. Look for:
+
+- unexpected tools or scopes,
+- a sudden rise in `tool_error` (bad contracts or containment rejections),
+- activity in a namespace you thought was idle.
+
+The log rotates at 5 MiB (`audit.log.1`). It is a local, same-user file: useful for visibility,
+not tamper-proof.
+
+## Interpreting `doctor`
+
+`doctor` checks snapshot/WAL checksums and then the graph's internal invariants. Integrity
+issues mean the in-memory structure disagrees with itself (for example a supersede pointer to a
+missing node or a tag bitmap that no longer matches its nodes). If any are reported:
+
+1. Stop the daemon.
+2. Back up the whole data directory.
+3. `mementofs export --out rescue.jsonl` if the store still opens.
+4. Try `mementofs restore-backup 1 --yes`, or import the export into a fresh directory.
+5. Re-run `doctor` before starting the daemon.
+
+Do not delete the data directory to "fix" a report.
+
+## Retention guidance
+
+- `ephemeral` (24 h) and `sprint` (14 d) notes age out on their own. Use them for scratch and
+  in-flight work.
+- `architectural` (180 d sliding) and `permanent` notes are the long-term memory; they need
+  deliberate pruning.
+- Purge superseded notes only when the replacement is trusted:
+  `compact --purge-superseded-older-than 90`.
+- Keep an off-machine encrypted export (see the README) if the memories matter. Snapshots and
+  backups protect against corruption; they do not protect against losing the machine.
+
+## Scheduling
+
+There is no built-in scheduler for maintenance. Use the OS: a monthly cron/systemd timer entry,
+or a Windows Task Scheduler task running:
+
+```powershell
+mementofs compact --purge-expired
+```
+
+Run it while no agent session needs the daemon, or accept the short lock contention.

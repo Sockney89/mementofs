@@ -17,6 +17,18 @@ and the project adheres to [Semantic Versioning](https://semver.org/).
   replacement outside the scope is announced without its path or summary.
 - JSONL audit log (`audit.log`) of tool calls with scope, tool, path-like
   fields and outcome (never bodies or summaries).
+- `mementofs stats` for per-namespace node/tag/edge/pending counts, live or
+  offline.
+- `mementofs duplicates` for exact and near-duplicate memory headers (Jaccard
+  similarity, no automatic merging).
+- `mementofs audit` to summarize the audit log.
+- `mementofs doctor` now also checks graph invariants (path map, edge
+  symmetry, supersede targets, tag bitmaps, pending sources, id space) via a
+  read-only in-memory recovery path.
+
+### Changed
+
+- `daemon --stop` returns only after the data-directory lock is released.
 
 ## [0.6.0] - Unreleased
 

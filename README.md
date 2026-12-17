@@ -75,6 +75,9 @@ mementofs overview | search | read | write | link | forget
 mementofs tools [--json] | init | completions <shell>
 mementofs service install|uninstall|restart|status
 mementofs status [--json] | logs [--lines N] [--follow]
+mementofs stats [--prefix PATH] [--json]
+mementofs duplicates [--prefix PATH] [--threshold F] [--json]
+mementofs audit [--prefix PATH] [--limit N] [--json]
 mementofs export | import | doctor | restore-backup | compact
 ```
 
@@ -121,6 +124,23 @@ MEMENTOFS_SCOPE=/projects/purchase-rw mementofs read /projects/purchase-rw/overv
 - `audit.log` in the data directory records each tool call (scope, tool, path-like fields, outcome); it never records bodies or summaries.
 
 This is a guardrail, not an authorization boundary: a same-user process can connect without a scope or choose another one. Real isolation means a separate OS user and data directory. The default remains unscoped.
+
+## Memory lifecycle
+
+```sh
+mementofs stats --prefix /projects/purchase-rw --json
+mementofs duplicates --threshold 0.8
+mementofs audit --limit 50
+mementofs doctor --json                 # daemon stopped: checks integrity too
+mementofs compact --dry-run
+mementofs compact --purge-expired --purge-superseded-older-than 90
+```
+
+`stats` reports active/expired/superseded nodes, tags, edges and pending links per namespace.
+`duplicates` finds identical and near-duplicate headers (no automatic merging). `audit` summarizes
+the containment audit log. `doctor` now checks graph invariants in addition to file checksums.
+See [`docs/lifecycle.md`](docs/lifecycle.md) for the monthly routine, interpretation and retention
+guidance.
 
 ## Search
 
@@ -200,6 +220,7 @@ The technical specification is the source of truth for the design: [`MEMENTOFS_S
 - [`CHANGELOG.md`](CHANGELOG.md) -- release history
 - [`BENCHMARKS.md`](BENCHMARKS.md) -- benchmark methodology and results
 - [`docs/troubleshooting.md`](docs/troubleshooting.md) -- recovery and diagnostics
+- [`docs/lifecycle.md`](docs/lifecycle.md) -- memory hygiene and retention
 - [`docs/dogfood.md`](docs/dogfood.md) -- OpenCode dogfood notes
 
 ## License
