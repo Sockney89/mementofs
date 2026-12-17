@@ -5,7 +5,7 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project adheres to [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.7.0] - 2026-12-17
 
 ### Added
 
@@ -30,7 +30,7 @@ and the project adheres to [Semantic Versioning](https://semver.org/).
 
 - `daemon --stop` returns only after the data-directory lock is released.
 
-## [0.6.0] - Unreleased
+## [0.6.0] - 2026-12-17
 
 First tagged release. It includes the work of milestones 1-6.
 
@@ -68,4 +68,5 @@ First tagged release. It includes the work of milestones 1-6.
   directory is not encrypted at rest; encrypted exports are available for
   copies that leave the machine.
 
+[0.7.0]: https://github.com/Sockney89/mementofs/releases/tag/v0.7.0
 [0.6.0]: https://github.com/Sockney89/mementofs/releases/tag/v0.6.0

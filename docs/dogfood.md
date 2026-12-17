@@ -40,6 +40,6 @@ interactive run above is authoritative. Worth re-checking after an OpenCode upgr
 
 ## Follow-ups
 
-- Repeat the run with a released binary (after `v0.6.0` is tagged).
+- Repeat the run with a released binary (after `v0.7.0` is tagged).
 - Record latency and tool-schema token usage from a longer session.
 - Try a graph large enough (10k+ notes) to exercise overview/search at scale in a real agent.
