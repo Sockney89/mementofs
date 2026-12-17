@@ -26,6 +26,11 @@ fn cli_ok(args: &[&str]) -> Output {
     output
 }
 
+fn stop_and_wait(data_dir: &std::path::Path) {
+    stop_daemon(data_dir);
+    wait_until_stopped(data_dir);
+}
+
 #[test]
 fn call_accepts_arg_overrides() {
     let dir = tempfile::tempdir().unwrap();
@@ -250,4 +255,146 @@ fn version_matches_the_package() {
     let output = cli_ok(&["--version"]);
     let text = String::from_utf8_lossy(&output.stdout);
     assert!(text.contains(env!("CARGO_PKG_VERSION")), "{text}");
+}
+
+#[test]
+fn stats_agree_live_and_offline() {
+    let dir = tempfile::tempdir().unwrap();
+    let _guard = DaemonGuard::new(dir.path());
+    for path in ["/projects/demo/a", "/projects/demo/b"] {
+        call_json(
+            dir.path(),
+            "memento_write",
+            &format!(
+                r#"{{"path":"{path}","title":"Stats note","summary":"A sufficiently long one-line summary.","body":"body","tags":["demo","stats"],"ttl_tier":"sprint"}}"#
+            ),
+        );
+    }
+
+    let live = cli_ok(&[
+        "--data-dir",
+        dir.path().to_str().unwrap(),
+        "stats",
+        "--json",
+    ]);
+    let live: Value = serde_json::from_slice(&live.stdout).unwrap();
+    assert_eq!(live["running"], true);
+    assert_eq!(live["namespace"]["total_nodes"], 2);
+
+    stop_and_wait(dir.path());
+    let offline = cli_ok(&[
+        "--data-dir",
+        dir.path().to_str().unwrap(),
+        "stats",
+        "--json",
+    ]);
+    let offline: Value = serde_json::from_slice(&offline.stdout).unwrap();
+    assert_eq!(offline["running"], false);
+    assert_eq!(offline["namespace"]["total_nodes"], 2);
+    assert_eq!(offline["namespace"]["tags"], 2);
+
+    let scoped = cli_ok(&[
+        "--data-dir",
+        dir.path().to_str().unwrap(),
+        "stats",
+        "--prefix",
+        "/projects/demo",
+        "--json",
+    ]);
+    let scoped: Value = serde_json::from_slice(&scoped.stdout).unwrap();
+    assert_eq!(scoped["namespace"]["path_prefix"], "/projects/demo");
+    assert_eq!(scoped["namespace"]["total_nodes"], 2);
+}
+
+#[test]
+fn duplicates_reports_planted_pairs() {
+    let dir = tempfile::tempdir().unwrap();
+    let _guard = DaemonGuard::new(dir.path());
+    let notes = [
+        (
+            "/projects/demo/a",
+            "JWT token validation contract",
+            "RS256 bearer token validation rules and key rotation.",
+        ),
+        (
+            "/projects/demo/b",
+            "JWT token validation contract",
+            "RS256 bearer token validation rules and key rotation.",
+        ),
+        (
+            "/projects/demo/c",
+            "JWT token validation behavior",
+            "RS256 bearer token validation rules and key rotation.",
+        ),
+        (
+            "/projects/demo/d",
+            "Postgres connection pool",
+            "Migration and vacuum notes for the database.",
+        ),
+    ];
+    for (path, title, summary) in notes {
+        call_json(
+            dir.path(),
+            "memento_write",
+            &format!(
+                r#"{{"path":"{path}","title":"{title}","summary":"{summary}","body":"body","tags":["demo","duplicates"],"ttl_tier":"sprint"}}"#
+            ),
+        );
+    }
+    stop_and_wait(dir.path());
+
+    let output = cli_ok(&[
+        "--data-dir",
+        dir.path().to_str().unwrap(),
+        "duplicates",
+        "--json",
+    ]);
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["nodes_checked"], 4);
+    let pairs = report["pairs"].as_array().unwrap();
+    assert!(pairs.iter().any(|pair| pair["kind"] == "identical"));
+    assert!(pairs.iter().any(|pair| pair["kind"] == "similar"));
+    assert!(
+        pairs
+            .iter()
+            .all(|pair| pair["a"]["path"] != "/projects/demo/d")
+    );
+}
+
+#[test]
+fn audit_and_doctor_report_scoped_activity() {
+    let dir = tempfile::tempdir().unwrap();
+    let _guard = DaemonGuard::new(dir.path());
+
+    cli_ok(&[
+        "--data-dir",
+        dir.path().to_str().unwrap(),
+        "--scope",
+        "/projects/allowed",
+        "call",
+        "memento_overview",
+        "{}",
+    ]);
+
+    let output = cli_ok(&[
+        "--data-dir",
+        dir.path().to_str().unwrap(),
+        "audit",
+        "--json",
+    ]);
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["summary"]["total"], 1);
+    assert_eq!(report["summary"]["by_tool"]["memento_overview"], 1);
+    assert_eq!(report["summary"]["by_scope"]["/projects/allowed"], 1);
+
+    stop_and_wait(dir.path());
+    let output = cli_ok(&[
+        "--data-dir",
+        dir.path().to_str().unwrap(),
+        "doctor",
+        "--json",
+    ]);
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["integrity"]["ok"], true);
+    assert!(report["integrity"]["issues"].as_array().unwrap().is_empty());
 }
