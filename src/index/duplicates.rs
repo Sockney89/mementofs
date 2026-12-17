@@ -92,10 +92,18 @@ pub fn find_duplicates(
         .iter()
         .map(|node| {
             let mut tokens = HashSet::new();
-            tokens.extend(tokenize(&node.title));
-            tokens.extend(tokenize(&node.summary));
+            tokens.extend(
+                tokenize(&node.title)
+                    .into_iter()
+                    .map(|token| token.into_owned()),
+            );
+            tokens.extend(
+                tokenize(&node.summary)
+                    .into_iter()
+                    .map(|token| token.into_owned()),
+            );
             for tag in &node.tags {
-                tokens.extend(tokenize(tag));
+                tokens.extend(tokenize(tag).into_iter().map(|token| token.into_owned()));
             }
             tokens
         })

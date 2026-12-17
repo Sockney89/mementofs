@@ -5,6 +5,7 @@
 //! common defaults (`k1 = 1.2`, `b = 0.75`) and field boosts come from the
 //! specification (title 3.0, tags 2.5, summary 2.0, body 1.0).
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use crate::model::{MemoryNode, NodeId};
@@ -14,11 +15,20 @@ const B: f32 = 0.75;
 const MAX_TOKEN_CHARS: usize = 64;
 
 /// Tokenize text: lowercase alphanumeric runs, capped at 64 characters.
-pub fn tokenize(text: &str) -> Vec<String> {
+///
+/// Tokens that are already lowercase borrow from the input instead of
+/// allocating a new string.
+pub fn tokenize(text: &str) -> Vec<Cow<'_, str>> {
     text.split(|c: char| !c.is_alphanumeric())
         .filter(|token| !token.is_empty())
-        .map(str::to_lowercase)
         .filter(|token| token.chars().count() <= MAX_TOKEN_CHARS)
+        .map(|token| {
+            if token.chars().any(|c| c.is_uppercase()) {
+                Cow::Owned(token.to_lowercase())
+            } else {
+                Cow::Borrowed(token)
+            }
+        })
         .collect()
 }
 
@@ -48,22 +58,84 @@ impl Field {
 }
 
 #[derive(Debug, Clone, Default)]
-struct DocStats {
+pub(crate) struct DocStats {
     lens: [u32; 4],
     terms: HashSet<String>,
 }
 
-/// Field-weighted inverted index with incremental maintenance.
-#[derive(Debug, Clone, Default)]
-pub struct Bm25Index {
+/// One shard of the inverted index. Documents are assigned by `id % shards`.
+#[derive(Debug, Default)]
+pub(crate) struct Bm25Shard {
     postings: HashMap<String, HashMap<NodeId, [u32; 4]>>,
+}
+
+/// One shard's parallel build output: postings, doc stats, field totals, count.
+pub(crate) type ShardBuild = (Bm25Shard, Vec<(NodeId, DocStats)>, [u64; 4], u64);
+
+/// Field-weighted inverted index with incremental maintenance.
+///
+/// The postings are sharded so a rebuild can run on all cores; IDF and field
+/// averages are always computed from the global totals, so sharding does not
+/// change scores.
+#[derive(Debug)]
+pub struct Bm25Index {
+    shards: Vec<Bm25Shard>,
     /// Node id -> stats. A dense slot table keeps scoring lookups O(1).
     docs: Vec<Option<DocStats>>,
     total_len: [u64; 4],
     doc_count: u64,
 }
 
+impl Default for Bm25Index {
+    fn default() -> Self {
+        Self {
+            shards: vec![Bm25Shard::default()],
+            docs: Vec::new(),
+            total_len: [0; 4],
+            doc_count: 0,
+        }
+    }
+}
+
 impl Bm25Index {
+    fn shard_index(&self, id: NodeId) -> usize {
+        id as usize % self.shards.len()
+    }
+
+    fn document_frequency(&self, term: &str) -> usize {
+        self.shards
+            .iter()
+            .map(|shard| shard.postings.get(term).map_or(0, |posting| posting.len()))
+            .sum()
+    }
+
+    /// Assemble an index from parallel-built shards.
+    pub(crate) fn from_shards(built: Vec<ShardBuild>, max_id: NodeId) -> Self {
+        let mut docs = vec![None; max_id as usize + 1];
+        let mut total_len = [0u64; 4];
+        let mut doc_count = 0;
+        let mut shards = Vec::with_capacity(built.len());
+        for (shard, shard_docs, shard_len, shard_count) in built {
+            for (id, doc) in shard_docs {
+                docs[id as usize] = Some(doc);
+            }
+            for field in Field::ALL {
+                total_len[field.index()] += shard_len[field.index()];
+            }
+            doc_count += shard_count;
+            shards.push(shard);
+        }
+        if shards.is_empty() {
+            shards.push(Bm25Shard::default());
+        }
+        Self {
+            shards,
+            docs,
+            total_len,
+            doc_count,
+        }
+    }
+
     /// Number of indexed documents.
     pub fn len(&self) -> u64 {
         self.doc_count
@@ -86,13 +158,15 @@ impl Bm25Index {
             return;
         };
         for term in doc.terms {
+            let index = self.shard_index(id);
+            let shard = &mut self.shards[index];
             let mut empty = false;
-            if let Some(posting) = self.postings.get_mut(&term) {
+            if let Some(posting) = shard.postings.get_mut(&term) {
                 posting.remove(&id);
                 empty = posting.is_empty();
             }
             if empty {
-                self.postings.remove(&term);
+                shard.postings.remove(&term);
             }
         }
         for field in Field::ALL {
@@ -103,21 +177,27 @@ impl Bm25Index {
     }
 
     /// Raw BM25 score of one document for already-tokenized query terms.
-    pub fn score(&self, id: NodeId, query_terms: &[String]) -> f32 {
+    pub fn score(&self, id: NodeId, query_terms: &[Cow<'_, str>]) -> f32 {
         let Some(doc) = self.docs.get(id as usize).and_then(Option::as_ref) else {
             return 0.0;
         };
         let avgs = self.averages();
+        let shard = &self.shards[self.shard_index(id)];
         let n = self.doc_count as f32;
         let mut raw = 0.0;
         for term in query_terms {
-            let Some(posting) = self.postings.get(term) else {
+            let df = self.document_frequency(term.as_ref());
+            if df == 0 {
+                continue;
+            }
+            let Some(tfs) = shard
+                .postings
+                .get(term.as_ref())
+                .and_then(|posting| posting.get(&id))
+            else {
                 continue;
             };
-            let Some(tfs) = posting.get(&id) else {
-                continue;
-            };
-            let weights = term_weights(idf(n, posting.len() as f32));
+            let weights = term_weights(idf(n, df as f32));
             raw += Self::score_document(doc, tfs, &weights, &avgs);
         }
         raw
@@ -130,7 +210,7 @@ impl Bm25Index {
     /// which is what keeps search proportional to posting-list size.
     pub fn score_candidates(
         &self,
-        query_terms: &[String],
+        query_terms: &[Cow<'_, str>],
         allowed: Option<&HashSet<NodeId>>,
     ) -> Vec<(NodeId, f32)> {
         let avgs = self.averages();
@@ -148,25 +228,31 @@ impl Bm25Index {
         });
 
         for term in query_terms {
-            let Some(posting) = self.postings.get(term) else {
+            let df = self.document_frequency(term.as_ref());
+            if df == 0 {
                 continue;
-            };
-            let weights = term_weights(idf(n, posting.len() as f32));
-            for (id, tfs) in posting {
-                let index = *id as usize;
-                if mask
-                    .as_ref()
-                    .is_some_and(|mask| !mask.get(index).copied().unwrap_or(false))
-                {
-                    continue;
-                }
-                let Some(Some(doc)) = self.docs.get(index) else {
+            }
+            let weights = term_weights(idf(n, df as f32));
+            for shard in &self.shards {
+                let Some(posting) = shard.postings.get(term.as_ref()) else {
                     continue;
                 };
-                if scores[index] == 0.0 {
-                    touched.push(*id);
+                for (id, tfs) in posting {
+                    let index = *id as usize;
+                    if mask
+                        .as_ref()
+                        .is_some_and(|mask| !mask.get(index).copied().unwrap_or(false))
+                    {
+                        continue;
+                    }
+                    let Some(Some(doc)) = self.docs.get(index) else {
+                        continue;
+                    };
+                    if scores[index] == 0.0 {
+                        touched.push(*id);
+                    }
+                    scores[index] += Self::score_document(doc, tfs, &weights, &avgs);
                 }
-                scores[index] += Self::score_document(doc, tfs, &weights, &avgs);
             }
         }
 
@@ -215,19 +301,12 @@ impl Bm25Index {
     }
 
     /// Insert a document whose fields are already tokenized (parallel rebuild).
-    pub(crate) fn add_tokenized(&mut self, id: NodeId, fields: [Vec<String>; 4]) {
-        let mut doc = DocStats::default();
-        for (field, tokens) in Field::ALL.into_iter().zip(fields) {
-            doc.lens[field.index()] = tokens.len() as u32;
-            self.total_len[field.index()] += tokens.len() as u64;
-            for token in tokens {
-                self.postings
-                    .entry(token.clone())
-                    .or_default()
-                    .entry(id)
-                    .or_default()[field.index()] += 1;
-                doc.terms.insert(token);
-            }
+    pub(crate) fn add_tokenized(&mut self, id: NodeId, fields: [Vec<Cow<'_, str>>; 4]) {
+        let index = self.shard_index(id);
+        let shard = &mut self.shards[index];
+        let (doc, lens) = index_document(&mut shard.postings, id, fields);
+        for field in Field::ALL {
+            self.total_len[field.index()] += lens[field.index()];
         }
         self.doc_count += 1;
         if self.docs.len() <= id as usize {
@@ -245,11 +324,56 @@ impl Bm25Index {
     }
 }
 
+/// Insert one document into a posting map.
+fn index_document(
+    postings: &mut HashMap<String, HashMap<NodeId, [u32; 4]>>,
+    id: NodeId,
+    fields: [Vec<Cow<'_, str>>; 4],
+) -> (DocStats, [u64; 4]) {
+    let mut doc = DocStats::default();
+    let mut lens = [0u64; 4];
+    for (field, tokens) in Field::ALL.into_iter().zip(fields) {
+        doc.lens[field.index()] = tokens.len() as u32;
+        lens[field.index()] = tokens.len() as u64;
+        for token in tokens {
+            if let Some(posting) = postings.get_mut(token.as_ref()) {
+                posting.entry(id).or_default()[field.index()] += 1;
+            } else {
+                let mut frequencies = [0u32; 4];
+                frequencies[field.index()] = 1;
+                let mut posting = HashMap::new();
+                posting.insert(id, frequencies);
+                postings.insert(token.to_string(), posting);
+            }
+            if !doc.terms.contains(token.as_ref()) {
+                doc.terms.insert(token.into_owned());
+            }
+        }
+    }
+    (doc, lens)
+}
+
+/// Build one shard's postings and document stats (runs in a rayon task).
+pub(crate) fn build_shard(nodes: &[&MemoryNode]) -> ShardBuild {
+    let mut shard = Bm25Shard::default();
+    let mut docs = Vec::with_capacity(nodes.len());
+    let mut total_len = [0u64; 4];
+    for node in nodes {
+        let (doc, lens) = index_document(&mut shard.postings, node.id, tokenize_fields(node));
+        for field in Field::ALL {
+            total_len[field.index()] += lens[field.index()];
+        }
+        docs.push((node.id, doc));
+    }
+    (shard, docs, total_len, nodes.len() as u64)
+}
+
 /// Tokenize every BM25 field of a node.
-pub(crate) fn tokenize_fields(node: &MemoryNode) -> [Vec<String>; 4] {
+pub(crate) fn tokenize_fields(node: &MemoryNode) -> [Vec<Cow<'_, str>>; 4] {
+    let tags: Vec<Cow<'_, str>> = node.tags.iter().flat_map(|tag| tokenize(tag)).collect();
     [
         tokenize(&node.title),
-        tokenize(&node.tags.join(" ")),
+        tags,
         tokenize(&node.summary),
         tokenize(&node.body),
     ]
@@ -395,6 +519,56 @@ mod tests {
         let allowed: HashSet<NodeId> = [1].into_iter().collect();
         let filtered = index.score_candidates(&terms, Some(&allowed));
         assert!(filtered.iter().all(|(id, _)| *id == 1));
+    }
+
+    #[test]
+    fn sharded_scoring_matches_a_single_shard() {
+        let nodes: Vec<MemoryNode> = (0..20)
+            .map(|i| {
+                node(
+                    i,
+                    &format!("title {i} jwt"),
+                    "A summary about tokens.",
+                    &format!("body {} token validation", i % 3),
+                    &["auth", "x"],
+                )
+            })
+            .collect();
+
+        let mut single = Bm25Index::default();
+        for node in &nodes {
+            single.upsert(node);
+        }
+
+        let shard_count = 4usize;
+        let mut buckets: Vec<Vec<&MemoryNode>> = vec![Vec::new(); shard_count];
+        let mut max_id = 0;
+        for node in &nodes {
+            buckets[node.id as usize % shard_count].push(node);
+            max_id = max_id.max(node.id);
+        }
+        let built: Vec<_> = buckets.iter().map(|bucket| build_shard(bucket)).collect();
+        let sharded = Bm25Index::from_shards(built, max_id);
+        assert_eq!(sharded.len(), single.len());
+
+        for query in ["jwt", "token validation", "auth", "missing"] {
+            let terms = tokenize(query);
+            for node in &nodes {
+                let a = single.score(node.id, &terms);
+                let b = sharded.score(node.id, &terms);
+                assert!((a - b).abs() < 1e-5, "{query} node {}: {a} vs {b}", node.id);
+            }
+
+            let mut a = single.score_candidates(&terms, None);
+            a.sort_by_key(|(id, _)| *id);
+            let mut b = sharded.score_candidates(&terms, None);
+            b.sort_by_key(|(id, _)| *id);
+            assert_eq!(a.len(), b.len());
+            for ((id_a, score_a), (id_b, score_b)) in a.iter().zip(&b) {
+                assert_eq!(id_a, id_b);
+                assert!((score_a - score_b).abs() < 1e-4);
+            }
+        }
     }
 
     #[test]

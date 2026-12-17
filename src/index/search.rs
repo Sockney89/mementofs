@@ -121,16 +121,19 @@ impl SearchEngine {
     pub fn rebuild(&mut self, store: &MemoryStore, vectors: Vec<(NodeId, Vec<i8>)>) {
         use rayon::prelude::*;
 
-        let nodes: Vec<&MemoryNode> = store.iter_nodes().collect();
-        let tokenized: Vec<[Vec<String>; 4]> = nodes
-            .par_iter()
-            .map(|node| crate::index::bm25::tokenize_fields(node))
-            .collect();
-
-        self.bm25 = Bm25Index::default();
-        for (node, fields) in nodes.into_iter().zip(tokenized) {
-            self.bm25.add_tokenized(node.id, fields);
+        let shard_count = rayon::current_num_threads().max(1);
+        let mut buckets: Vec<Vec<&MemoryNode>> = vec![Vec::new(); shard_count];
+        let mut max_id: NodeId = 0;
+        for node in store.iter_nodes() {
+            buckets[node.id as usize % shard_count].push(node);
+            max_id = max_id.max(node.id);
         }
+
+        let built: Vec<_> = buckets
+            .into_par_iter()
+            .map(|bucket| crate::index::bm25::build_shard(&bucket))
+            .collect();
+        self.bm25 = Bm25Index::from_shards(built, max_id);
         self.vectors = VectorIndex::from_state(vectors);
     }
 
