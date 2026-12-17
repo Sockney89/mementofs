@@ -20,10 +20,14 @@ Early development. **Milestone 4 of 4** of the initial roadmap is implemented, p
 - data protection: a poisoned-store safety state after WAL failures, optional node/WAL limits, portable JSONL export/import, passphrase-encrypted archives, `doctor`, `restore-backup` and `compact`
 - scale: an incremental directory/tag index (overview no longer scans the corpus), postings-driven BM25 with a bounded top-K heap, 100k-node benchmarks and a memory-footprint harness
 - integration: dual-era MCP (`server/discover` and stateless 2026-07-28 requests alongside the legacy handshake), CLI argument helpers, tool listing, setup snippets, completions and a per-user service installer
+- operations: 0.6.0 release packaging, daemon file logging with rotation, service restart/log access, richer status, live doctor mode and friendly memory verbs
 
 The API and on-disk formats may still change before 1.0.
 
 ## Install and use
+
+Prebuilt archives for Windows x86_64, Linux x86_64 and macOS (ARM and Intel) are attached to
+tagged GitHub releases. From source:
 
 ```sh
 cargo install --path .
@@ -35,17 +39,18 @@ mementofs daemon --stop       # snapshot and stop it
 mementofs mcp                 # MCP over stdio; auto-starts the daemon if needed
 mementofs mcp --standalone    # single-process MCP server, no daemon
 mementofs call memento_search '{"query":"jwt"}'
+mementofs search jwt --tags-all auth
+mementofs write --path /projects/demo/a --title Demo --summary "A long enough summary." --body body --tags demo,auth --ttl-tier sprint
+mementofs read /projects/demo/a
 mementofs call memento_write --arg path=/projects/demo/a --arg title=Demo --arg summary="A long enough summary." --arg body=body --arg 'tags=["demo","x"]' --arg ttl_tier=sprint
 mementofs tools --json
 mementofs init                          # OpenCode + AGENTS.md snippets
 mementofs completions powershell
 mementofs service install --dry-run     # per-user service artifact
+mementofs service restart
+mementofs logs --lines 50
 mementofs status --json
-mementofs export --out backup.jsonl          # or --encrypt with MEMENTOFS_PASSPHRASE
-mementofs import --in backup.jsonl
 mementofs doctor --json
-mementofs compact --purge-expired --dry-run
-mementofs restore-backup 1 --yes
 ```
 
 The data directory is `--data-dir <DIR>` or `MEMENTOFS_DATA_DIR`, defaulting to the platform local data directory (`%LOCALAPPDATA%\mementofs` on Windows, `~/.local/share/mementofs` on Linux).
@@ -125,6 +130,7 @@ These are design goals. Nothing here is a guarantee of performance, stability or
 - ONNX / `fastembed` local embedding backend (the Ollama backend exists behind the `ollama` feature)
 - App-level encryption at rest
 - Body offloading / memory tiering, and WAND-style pruning for queries that match most nodes
+- Daemon idle timeout (an auto-started daemon runs until stopped or rebooted)
 
 ## Architecture
 
@@ -150,6 +156,11 @@ cargo fmt --all -- --check
 ## Documentation
 
 The technical specification is the source of truth for the design: [`MEMENTOFS_SPEC.md`](MEMENTOFS_SPEC.md).
+
+- [`CHANGELOG.md`](CHANGELOG.md) -- release history
+- [`BENCHMARKS.md`](BENCHMARKS.md) -- benchmark methodology and results
+- [`docs/troubleshooting.md`](docs/troubleshooting.md) -- recovery and diagnostics
+- [`docs/dogfood.md`](docs/dogfood.md) -- OpenCode dogfood notes
 
 ## License
 
