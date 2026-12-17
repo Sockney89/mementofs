@@ -18,6 +18,7 @@ pub mod store;
 mod archive;
 mod logging;
 mod maintenance;
+mod scope;
 mod service;
 
 /// Current Unix timestamp in seconds.
