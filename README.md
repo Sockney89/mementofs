@@ -67,6 +67,7 @@ local data directory (`%LOCALAPPDATA%\mementofs` on Windows, `~/.local/share/mem
 ## CLI
 
 ```sh
+mementofs [--data-dir DIR] [--scope PATH] <command>
 mementofs daemon [--stop] [--log-file FILE]     # shared daemon
 mementofs mcp [--standalone]                    # MCP over stdio (bridge or in-process)
 mementofs call <tool> [json] [--arg k=v ...]    # generic tool call; @file or - for stdin
@@ -104,6 +105,22 @@ For an always-on daemon, `mementofs service install` registers a per-user servic
 ## MCP tools
 
 `memento_overview`, `memento_search`, `memento_read`, `memento_write`, `memento_link`, `memento_forget`; schemas and behavior are defined in [`MEMENTOFS_SPEC.md`](MEMENTOFS_SPEC.md) section 9. The server speaks both MCP eras: the legacy `initialize` handshake and the stateless 2026-07-28 revision (`server/discover`, per-request `_meta`, `resultType`).
+
+## Containment
+
+An opt-in scope keeps an agent session inside one virtual namespace:
+
+```sh
+mementofs --scope /projects/purchase-rw mcp
+mementofs --scope /projects/purchase-rw search jwt
+MEMENTOFS_SCOPE=/projects/purchase-rw mementofs read /projects/purchase-rw/overview
+```
+
+- The daemon enforces it per connection: writes, reads, links, forgets, supersedes targets and wikilink targets must be inside; search and overview default to the scope.
+- Cross-scope scent links are hidden from reads.
+- `audit.log` in the data directory records each tool call (scope, tool, path-like fields, outcome); it never records bodies or summaries.
+
+This is a guardrail, not an authorization boundary: a same-user process can connect without a scope or choose another one. Real isolation means a separate OS user and data directory. The default remains unscoped.
 
 ## Search
 

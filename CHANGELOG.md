@@ -5,6 +5,19 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- Opt-in session containment: `--scope <PATH>` (or `MEMENTOFS_SCOPE`) restricts
+  every MCP tool to a virtual path prefix. Search and overview default to the
+  scope, and cross-scope links, wikilinks and supersedes targets are rejected
+  with `ERR_OUT_OF_SCOPE`.
+- Scoped reads hide Information Scent outside the scope; a superseded
+  replacement outside the scope is announced without its path or summary.
+- JSONL audit log (`audit.log`) of tool calls with scope, tool, path-like
+  fields and outcome (never bodies or summaries).
+
 ## [0.6.0] - Unreleased
 
 First tagged release. It includes the work of milestones 1-6.

@@ -5,3 +5,4 @@
 - Record durable decisions with `memento_write`: `/projects/<repo>/<topic>/<slug>`, a 20-120 character summary, 2-8 kebab-case tags (include the project tag) and a `ttl_tier`. Use `architectural`/`permanent` for contracts and invariants, `sprint` for current work, `ephemeral` for scratch notes.
 - Use `memento_link` for typed connections and `memento_forget` for obsolete scratch notes.
 - Keep memories atomic (at most 1200 characters); never store secrets or whole-file dumps.
+- If `MEMENTOFS_SCOPE` is set, stay inside that namespace; do not try to read or write outside it.
