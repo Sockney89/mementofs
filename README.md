@@ -4,7 +4,7 @@ Local-only, in-memory semantic graph filesystem for AI coding agents, exposed ov
 
 MementoFS gives coding agents shared, cross-project long-term memory: atomic notes addressed by virtual POSIX-like paths, discovered through a compact registry and searched by header, without reading whole repositories into context.
 
-> **Latest release: v0.7.0** -- containment and memory-lifecycle tooling, on top of v0.6.0 (the first tagged release). Prebuilt binaries for Windows, Linux and macOS are attached to [GitHub Releases](https://github.com/Sockney89/mementofs/releases). The core loop has been verified end to end in OpenCode across two independent project sessions -- see [`docs/dogfood.md`](docs/dogfood.md).
+> **Latest release: v0.8.0** -- containment, memory lifecycle and the storage/startup performance work, on top of v0.6.0 (the first tagged release). Prebuilt binaries for Windows, Linux and macOS are attached to [GitHub Releases](https://github.com/Sockney89/mementofs/releases). The core loop has been verified end to end in OpenCode across two independent project sessions -- see [`docs/dogfood.md`](docs/dogfood.md).
 
 ## Status
 
