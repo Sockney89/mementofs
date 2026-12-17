@@ -76,3 +76,23 @@ is an estimate, not a measurement.
 
 The specification's 5 ms round-trip target is met at p95 in both cases. This is a single-machine
 measurement, not a guarantee.
+
+## Scale spike (0.7/0.8)
+
+Full context and decisions: [`docs/scale-decision.md`](docs/scale-decision.md). Summary on the
+realistic corpus (Windows, 16 GiB, release, medians):
+
+| Metric | 10k | 100k | 1M |
+|---|---:|---:|---:|
+| Tracked memory | 17 MB | 143 MB | 1.41 GB |
+| Process RSS | 43 MB | 246 MB | 2.71 GB |
+| Overview (root) | 96 us | 85 us | 85 us |
+| Search, rare term | 0.09 ms | 0.21 ms | 0.73 ms |
+| Search, common term | 12.4 ms | 130 ms | ~1.5-2.0 s |
+| Snapshot | 52 ms | 626 ms | 73.6 s |
+| Reopen | 444 ms | 4.3 s | 55.5 s |
+
+The adversarial 100k corpus (8 tags, deep paths, every node matching the query) costs 3775 B/node
+and 223 ms per common-term search. Overview is flat with size; startup and exhaustive search are
+the remaining scale problems. Body tiering is deferred: a realistic 1M graph fits in RAM.
+

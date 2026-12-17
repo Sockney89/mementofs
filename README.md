@@ -221,6 +221,7 @@ The technical specification is the source of truth for the design: [`MEMENTOFS_S
 - [`BENCHMARKS.md`](BENCHMARKS.md) -- benchmark methodology and results
 - [`docs/troubleshooting.md`](docs/troubleshooting.md) -- recovery and diagnostics
 - [`docs/lifecycle.md`](docs/lifecycle.md) -- memory hygiene and retention
+- [`docs/scale-decision.md`](docs/scale-decision.md) -- 1M-node measurements and next steps
 - [`docs/dogfood.md`](docs/dogfood.md) -- OpenCode dogfood notes
 
 ## License

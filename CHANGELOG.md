@@ -5,6 +5,18 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- Scale harness (`tests/scale.rs`) with process RSS, realistic/adversarial corpora and
+  persistence timings; findings in `docs/scale-decision.md`.
+
+### Fixed
+
+- BM25 candidate scoring no longer scans the whole dense score buffer for every query;
+  selective queries are roughly 22x faster at 1M nodes.
+
 ## [0.7.0] - 2026-12-17
 
 ### Added
