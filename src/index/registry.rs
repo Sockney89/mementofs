@@ -2,11 +2,14 @@
 //!
 //! [`RegistryIndex`] keeps the directory tree and tag counts incrementally, so
 //! [`RegistryIndex::overview`] is proportional to the number of directories
-//! under the requested prefix, not to the number of memory nodes. Expired
-//! nodes are evicted lazily from an expiry-ordered queue on each query.
+//! under the requested prefix, not to the number of memory nodes. It stores no
+//! per-node copy of paths or tags: removals receive the node from the store,
+//! and membership is a compact roaring bitmap. Expired nodes are evicted
+//! lazily from an expiry-ordered queue on each query.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use roaring::RoaringBitmap;
 use serde::Serialize;
 use smallvec::SmallVec;
 
@@ -42,31 +45,25 @@ pub struct Overview {
 #[derive(Debug, Default)]
 struct DirectoryAggregate {
     count: u32,
-    /// Timestamp -> how many nodes have it, so removals can restore the max.
-    updated: BTreeMap<i64, u32>,
+    max_updated: i64,
+    /// Set when the newest node leaves and the max must be recomputed lazily.
+    needs_recompute: bool,
     tags: HashMap<String, u32>,
 }
 
 impl DirectoryAggregate {
-    fn last_updated(&self) -> i64 {
-        self.updated.keys().next_back().copied().unwrap_or(0)
-    }
-
     fn add(&mut self, node: &MemoryNode) {
         self.count += 1;
-        *self.updated.entry(node.updated_at).or_default() += 1;
+        self.max_updated = self.max_updated.max(node.updated_at);
         for tag in &node.tags {
             *self.tags.entry(tag.clone()).or_default() += 1;
         }
     }
 
-    fn remove(&mut self, node: &NodeContribution) {
+    fn remove(&mut self, node: &MemoryNode) {
         self.count = self.count.saturating_sub(1);
-        if let Some(count) = self.updated.get_mut(&node.updated_at) {
-            *count -= 1;
-            if *count == 0 {
-                self.updated.remove(&node.updated_at);
-            }
+        if node.updated_at == self.max_updated {
+            self.needs_recompute = true;
         }
         for tag in &node.tags {
             if let Some(count) = self.tags.get_mut(tag) {
@@ -79,14 +76,6 @@ impl DirectoryAggregate {
     }
 }
 
-#[derive(Debug)]
-struct NodeContribution {
-    path: String,
-    tags: Vec<String>,
-    updated_at: i64,
-    expires_at: Option<i64>,
-}
-
 /// Incremental directory/tag index over active memory nodes.
 #[derive(Debug)]
 pub struct RegistryIndex {
@@ -94,8 +83,9 @@ pub struct RegistryIndex {
     directories: HashMap<String, DirectoryAggregate>,
     /// Parent directory -> immediate child directories.
     children: HashMap<String, BTreeSet<String>>,
-    nodes: HashMap<NodeId, NodeContribution>,
-    /// Expiry timestamp -> nodes, for lazy eviction.
+    /// Ids currently represented in the directory aggregates.
+    indexed: RoaringBitmap,
+    /// Expiry timestamp -> nodes, for lazy eviction (may contain stale entries).
     expiries: BTreeMap<i64, SmallVec<[NodeId; 4]>>,
 }
 
@@ -104,7 +94,7 @@ impl Default for RegistryIndex {
         let mut index = Self {
             directories: HashMap::new(),
             children: HashMap::new(),
-            nodes: HashMap::new(),
+            indexed: RoaringBitmap::new(),
             expiries: BTreeMap::new(),
         };
         index
@@ -117,28 +107,26 @@ impl Default for RegistryIndex {
 impl RegistryIndex {
     /// Number of indexed (non-superseded) nodes.
     pub fn len(&self) -> usize {
-        self.nodes.len()
+        self.indexed.len() as usize
     }
 
     pub fn is_empty(&self) -> bool {
-        self.nodes.is_empty()
+        self.indexed.is_empty()
     }
 
     /// Discard everything and index the given nodes.
     pub fn rebuild<'a>(&mut self, nodes: impl Iterator<Item = &'a MemoryNode>) {
         *self = Self::default();
         for node in nodes {
-            self.upsert(node);
+            self.add(node);
         }
     }
 
-    /// Insert or replace a node. Superseded nodes are not indexed.
-    pub fn upsert(&mut self, node: &MemoryNode) {
-        self.remove(node.id);
-        if node.is_superseded() {
+    /// Insert a node. Superseded nodes are not indexed.
+    pub fn add(&mut self, node: &MemoryNode) {
+        if node.is_superseded() || !self.indexed.insert(node.id) {
             return;
         }
-
         let chain = directory_chain(&node.path);
         for directory in &chain {
             self.directories
@@ -155,39 +143,21 @@ impl RegistryIndex {
         if let Some(expires) = node.expires_at {
             self.expiries.entry(expires).or_default().push(node.id);
         }
-        self.nodes.insert(
-            node.id,
-            NodeContribution {
-                path: node.path.clone(),
-                tags: node.tags.clone(),
-                updated_at: node.updated_at,
-                expires_at: node.expires_at,
-            },
-        );
     }
 
     /// Remove a node and prune directories that became empty.
-    pub fn remove(&mut self, id: NodeId) {
-        let Some(contribution) = self.nodes.remove(&id) else {
+    ///
+    /// The node is required so no per-node mirror has to be stored. Removing a
+    /// node that is not indexed is a no-op.
+    pub fn remove(&mut self, node: &MemoryNode) {
+        if !self.indexed.remove(node.id) {
             return;
-        };
-
-        if let Some(expires) = contribution.expires_at {
-            let empty = if let Some(ids) = self.expiries.get_mut(&expires) {
-                ids.retain(|pending| *pending != id);
-                ids.is_empty()
-            } else {
-                false
-            };
-            if empty {
-                self.expiries.remove(&expires);
-            }
         }
 
-        let chain = directory_chain(&contribution.path);
+        let chain = directory_chain(&node.path);
         for directory in chain.iter().rev() {
             let prune = if let Some(aggregate) = self.directories.get_mut(directory) {
-                aggregate.remove(&contribution);
+                aggregate.remove(node);
                 aggregate.count == 0 && directory != ROOT
             } else {
                 false
@@ -213,60 +183,48 @@ impl RegistryIndex {
     }
 
     /// Record a changed expiry (sliding TTL on read).
+    ///
+    /// Old expiry entries become stale and are skipped when they surface.
     pub fn touch(&mut self, id: NodeId, expires_at: Option<i64>) {
-        let Some(old) = self.nodes.get(&id).map(|node| node.expires_at) else {
-            return;
-        };
-        if old == expires_at {
-            return;
-        }
-        if let Some(old) = old {
-            let empty = if let Some(ids) = self.expiries.get_mut(&old) {
-                ids.retain(|pending| *pending != id);
-                ids.is_empty()
-            } else {
-                false
-            };
-            if empty {
-                self.expiries.remove(&old);
-            }
-        }
         if let Some(expires) = expires_at {
             self.expiries.entry(expires).or_default().push(id);
-        }
-        if let Some(node) = self.nodes.get_mut(&id) {
-            node.expires_at = expires_at;
         }
     }
 
     /// Build the Layer 1 view for a prefix, evicting expired nodes first.
-    pub fn overview(&mut self, prefix: Option<&str>, max_tags: usize, now: i64) -> Overview {
-        self.evict_expired(now);
+    pub fn overview(
+        &mut self,
+        nodes: &HashMap<NodeId, MemoryNode>,
+        prefix: Option<&str>,
+        max_tags: usize,
+        now: i64,
+    ) -> Overview {
+        self.evict_expired(nodes, now);
         let prefix = normalize_prefix(prefix);
 
+        self.ensure_updated(&prefix, nodes, now);
         let (total_nodes, tags) = match self.directories.get(&prefix) {
             Some(aggregate) => (aggregate.count, top_tags(&aggregate.tags, max_tags)),
             None => (0, Vec::new()),
         };
-        let directories = self
+
+        let child_paths: Vec<String> = self
             .children
             .get(&prefix)
-            .map(|children| {
-                children
-                    .iter()
-                    .filter_map(|path| {
-                        self.directories
-                            .get(path)
-                            .map(|aggregate| DirectorySummary {
-                                path: path.clone(),
-                                node_count: aggregate.count,
-                                last_updated: aggregate.last_updated(),
-                                top_tags: top_tags(&aggregate.tags, TOP_DIRECTORY_TAGS),
-                            })
-                    })
-                    .collect()
-            })
+            .map(|children| children.iter().cloned().collect())
             .unwrap_or_default();
+        let mut directories = Vec::with_capacity(child_paths.len());
+        for path in child_paths {
+            self.ensure_updated(&path, nodes, now);
+            if let Some(aggregate) = self.directories.get(&path) {
+                directories.push(DirectorySummary {
+                    path,
+                    node_count: aggregate.count,
+                    last_updated: aggregate.max_updated,
+                    top_tags: top_tags(&aggregate.tags, TOP_DIRECTORY_TAGS),
+                });
+            }
+        }
 
         Overview {
             directories,
@@ -275,15 +233,11 @@ impl RegistryIndex {
         }
     }
 
-    /// Rough footprint of the index: structs, keys, tag maps and node mirrors.
-    ///
-    /// Deliberately approximate -- it accounts for known allocations, not the
-    /// hash-table load factors of the standard collections.
+    /// Approximate footprint: structs, keys, tag maps, bitmap and expiry queue.
     pub fn approximate_memory_bytes(&self) -> usize {
         let mut total = 0;
         for (path, aggregate) in &self.directories {
             total += path.capacity() + std::mem::size_of::<DirectoryAggregate>();
-            total += aggregate.updated.len() * (std::mem::size_of::<(i64, u32)>() + 16);
             for tag in aggregate.tags.keys() {
                 total += tag.capacity() + std::mem::size_of::<u32>() + 16;
             }
@@ -294,35 +248,79 @@ impl RegistryIndex {
                 total += child.capacity() + std::mem::size_of::<usize>();
             }
         }
-        for node in self.nodes.values() {
-            total += std::mem::size_of::<NodeContribution>();
-            total += node.path.capacity();
-            total += node.tags.capacity() * std::mem::size_of::<String>();
-            total += node.tags.iter().map(String::capacity).sum::<usize>();
-        }
         for ids in self.expiries.values() {
             total += ids.capacity() * std::mem::size_of::<NodeId>();
         }
+        total += self.indexed.serialized_size();
         total
     }
 
-    fn evict_expired(&mut self, now: i64) {
+    fn ensure_updated(&mut self, directory: &str, nodes: &HashMap<NodeId, MemoryNode>, now: i64) {
+        let dirty = self
+            .directories
+            .get(directory)
+            .is_some_and(|aggregate| aggregate.needs_recompute);
+        if !dirty {
+            return;
+        }
+        let max_updated = nodes
+            .values()
+            .filter(|node| {
+                !node.is_superseded()
+                    && !node.is_expired(now)
+                    && under_prefix(&node.path, directory)
+            })
+            .map(|node| node.updated_at)
+            .max()
+            .unwrap_or(0);
+        if let Some(aggregate) = self.directories.get_mut(directory) {
+            aggregate.max_updated = max_updated;
+            aggregate.needs_recompute = false;
+        }
+    }
+
+    fn evict_expired(&mut self, nodes: &HashMap<NodeId, MemoryNode>, now: i64) {
         while let Some((&expires, _)) = self.expiries.iter().next() {
             if expires > now {
                 break;
             }
             let ids = self.expiries.remove(&expires).unwrap_or_default();
             for id in ids {
-                if self
-                    .nodes
-                    .get(&id)
-                    .is_some_and(|node| node.expires_at == Some(expires))
-                {
-                    self.remove(id);
+                let Some(node) = nodes.get(&id) else {
+                    continue;
+                };
+                if node.expires_at == Some(expires) && !node.is_superseded() {
+                    self.remove(node);
+                }
+            }
+        }
+
+        // Touches can leave stale entries; rebuild occasionally.
+        if self.expiries.len() > (self.indexed.len() as usize).saturating_mul(2).max(1024) {
+            self.rebuild_expiries(nodes);
+        }
+    }
+
+    fn rebuild_expiries(&mut self, nodes: &HashMap<NodeId, MemoryNode>) {
+        self.expiries.clear();
+        for id in &self.indexed {
+            if let Some(node) = nodes.get(&id) {
+                if let Some(expires) = node.expires_at {
+                    self.expiries.entry(expires).or_default().push(id);
                 }
             }
         }
     }
+}
+
+fn under_prefix(path: &str, prefix: &str) -> bool {
+    if prefix == ROOT {
+        return path.starts_with('/');
+    }
+    path == prefix
+        || path
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 fn normalize_prefix(prefix: Option<&str>) -> String {
@@ -395,6 +393,15 @@ mod tests {
         index
     }
 
+    fn overview(
+        index: &mut RegistryIndex,
+        store: &MemoryStore,
+        prefix: Option<&str>,
+        now: i64,
+    ) -> Overview {
+        index.overview(store.node_map(), prefix, 30, now)
+    }
+
     #[test]
     fn groups_by_immediate_child_directory() {
         let mut store = MemoryStore::new();
@@ -424,7 +431,7 @@ mod tests {
         );
 
         let mut index = index_of(&store);
-        let view = index.overview(Some("/projects/a"), 30, NOW);
+        let view = overview(&mut index, &store, Some("/projects/a"), NOW);
         assert_eq!(view.total_nodes, 3);
         assert_eq!(view.directories.len(), 2);
         assert_eq!(view.directories[0].path, "/projects/a/auth");
@@ -440,7 +447,7 @@ mod tests {
         write(&mut store, "/a/c", &["one", "three"], TtlTier::Sprint);
 
         let mut index = index_of(&store);
-        let view = index.overview(None, 2, NOW);
+        let view = index.overview(store.node_map(), None, 2, NOW);
         assert_eq!(view.tags.len(), 2);
         assert_eq!(view.tags[0].tag, "one");
         assert_eq!(view.tags[0].count, 2);
@@ -468,7 +475,7 @@ mod tests {
 
         let later = NOW + TtlTier::Ephemeral.base_ttl_secs().unwrap() + 1;
         let mut index = index_of(&store);
-        let view = index.overview(None, 30, later);
+        let view = overview(&mut index, &store, None, later);
         assert_eq!(view.total_nodes, 1);
         assert_eq!(view.directories[0].path, "/a");
         assert_eq!(view.directories[0].node_count, 1);
@@ -476,7 +483,7 @@ mod tests {
     }
 
     #[test]
-    fn tracks_latest_update_per_directory() {
+    fn tracks_latest_update_and_recomputes_after_removal() {
         let mut store = MemoryStore::new();
         write(&mut store, "/a/b/one", &["x", "y"], TtlTier::Sprint);
         store
@@ -492,9 +499,17 @@ mod tests {
                 NOW + 500,
             )
             .unwrap();
-        let mut index = index_of(&store);
-        let view = index.overview(Some("/a"), 30, NOW + 500);
-        assert_eq!(view.directories[0].last_updated, NOW + 500);
+
+        assert_eq!(
+            store.overview(Some("/a"), 30, NOW).directories[0].last_updated,
+            NOW + 500
+        );
+
+        store.forget("/a/b/two").unwrap();
+        assert_eq!(
+            store.overview(Some("/a"), 30, NOW).directories[0].last_updated,
+            NOW
+        );
     }
 
     #[test]
@@ -503,62 +518,69 @@ mod tests {
         write(&mut store, "/projects/x", &["x", "y"], TtlTier::Sprint);
         write(&mut store, "/scratch/y", &["x", "y"], TtlTier::Sprint);
         let mut index = index_of(&store);
-        let view = index.overview(Some("/"), 30, NOW);
+        let view = overview(&mut index, &store, Some("/"), NOW);
         assert_eq!(view.total_nodes, 2);
         assert_eq!(view.directories.len(), 2);
     }
 
     #[test]
-    fn incremental_remove_prunes_empty_directories() {
+    fn removing_prunes_empty_directories() {
         let mut store = MemoryStore::new();
-        let id = write(
+        write(
             &mut store,
             "/projects/a/auth/x",
             &["auth", "jwt"],
             TtlTier::Sprint,
         );
         let mut index = index_of(&store);
-        assert_eq!(index.overview(None, 30, NOW).total_nodes, 1);
+        assert_eq!(overview(&mut index, &store, None, NOW).total_nodes, 1);
 
-        index.remove(id);
+        let node = store.node("/projects/a/auth/x").unwrap();
+        index.remove(node);
         assert!(index.is_empty());
-        let view = index.overview(None, 30, NOW);
+        let view = overview(&mut index, &store, None, NOW);
         assert_eq!(view.total_nodes, 0);
         assert!(view.directories.is_empty());
         assert!(view.tags.is_empty());
     }
 
     #[test]
-    fn touch_keeps_a_node_past_its_original_expiry() {
+    fn stale_expiry_entries_do_not_evict_touched_nodes() {
         let mut store = MemoryStore::new();
-        let id = write(&mut store, "/a/b", &["x", "y"], TtlTier::Ephemeral);
-        let mut index = index_of(&store);
-        let after_original = NOW + TtlTier::Ephemeral.base_ttl_secs().unwrap() + 1;
+        write(&mut store, "/a/b", &["x", "y"], TtlTier::Ephemeral);
+        let original = store.node("/a/b").unwrap().expires_at.unwrap();
 
-        // Without a touch the node is evicted lazily.
-        assert_eq!(index.overview(None, 30, after_original).total_nodes, 0);
+        // Sliding TTL updates the node and pushes a newer expiry entry; the
+        // original entry becomes stale.
+        let path = "/a/b".to_string();
+        store.read(std::slice::from_ref(&path), NOW + 1_000);
 
-        let mut index = index_of(&store);
-        index.touch(id, Some(after_original + 10_000));
-        assert_eq!(index.overview(None, 30, after_original).total_nodes, 1);
+        assert_eq!(store.overview(None, 30, original + 1).total_nodes, 1);
     }
 
     #[test]
-    fn upsert_replaces_previous_contribution() {
+    fn adding_a_superseded_node_is_a_no_op() {
         let mut store = MemoryStore::new();
-        write(&mut store, "/a/b", &["old", "tag"], TtlTier::Sprint);
+        write(&mut store, "/a/b", &["x", "y"], TtlTier::Sprint);
+        write(&mut store, "/a/c", &["x", "y"], TtlTier::Sprint);
+        store
+            .write(
+                WriteInput::new(
+                    "/a/d",
+                    "Demo title",
+                    "A sufficiently long one-line summary.",
+                    "Body text.",
+                    vec!["x".to_string(), "y".to_string()],
+                    TtlTier::Sprint,
+                )
+                .with_supersedes("/a/c"),
+                NOW,
+            )
+            .unwrap();
+
         let mut index = index_of(&store);
-
-        let mut updated = store.node("/a/b").unwrap().clone();
-        updated.tags = vec!["new".to_string(), "tag".to_string()];
-        updated.updated_at = NOW + 1;
-        index.upsert(&updated);
-
-        assert_eq!(index.len(), 1);
-        let view = index.overview(None, 30, NOW + 1);
-        assert_eq!(view.total_nodes, 1);
-        assert!(view.tags.iter().any(|tag| tag.tag == "new"));
-        assert!(!view.tags.iter().any(|tag| tag.tag == "old"));
-        assert_eq!(view.directories[0].last_updated, NOW + 1);
+        let superseded = store.node("/a/c").unwrap();
+        index.add(superseded);
+        assert_eq!(index.len(), 2);
     }
 }

@@ -211,13 +211,11 @@ impl Bm25Index {
     }
 
     fn add(&mut self, node: &MemoryNode) {
-        let fields = [
-            tokenize(&node.title),
-            tokenize(&node.tags.join(" ")),
-            tokenize(&node.summary),
-            tokenize(&node.body),
-        ];
+        self.add_tokenized(node.id, tokenize_fields(node));
+    }
 
+    /// Insert a document whose fields are already tokenized (parallel rebuild).
+    pub(crate) fn add_tokenized(&mut self, id: NodeId, fields: [Vec<String>; 4]) {
         let mut doc = DocStats::default();
         for (field, tokens) in Field::ALL.into_iter().zip(fields) {
             doc.lens[field.index()] = tokens.len() as u32;
@@ -226,16 +224,16 @@ impl Bm25Index {
                 self.postings
                     .entry(token.clone())
                     .or_default()
-                    .entry(node.id)
+                    .entry(id)
                     .or_default()[field.index()] += 1;
                 doc.terms.insert(token);
             }
         }
         self.doc_count += 1;
-        if self.docs.len() <= node.id as usize {
-            self.docs.resize(node.id as usize + 1, None);
+        if self.docs.len() <= id as usize {
+            self.docs.resize(id as usize + 1, None);
         }
-        self.docs[node.id as usize] = Some(doc);
+        self.docs[id as usize] = Some(doc);
     }
 
     fn averages(&self) -> [f32; 4] {
@@ -245,6 +243,16 @@ impl Bm25Index {
         }
         averages
     }
+}
+
+/// Tokenize every BM25 field of a node.
+pub(crate) fn tokenize_fields(node: &MemoryNode) -> [Vec<String>; 4] {
+    [
+        tokenize(&node.title),
+        tokenize(&node.tags.join(" ")),
+        tokenize(&node.summary),
+        tokenize(&node.body),
+    ]
 }
 
 fn term_weights(idf: f32) -> [f32; 4] {

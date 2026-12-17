@@ -242,6 +242,9 @@ impl MemoryStore {
 
         let node_id = match self.paths.get(&validated.path).copied() {
             Some(id) => {
+                if let Some(old) = self.nodes.get(&id) {
+                    self.registry.remove(old);
+                }
                 let old_tags = self
                     .nodes
                     .get(&id)
@@ -388,12 +391,12 @@ impl MemoryStore {
         }
 
         if let Some(old_path) = &superseded {
-            if let Some(old_id) = self.paths.get(old_path).copied() {
-                self.registry.remove(old_id);
+            if let Some(old) = self.paths.get(old_path).and_then(|id| self.nodes.get(id)) {
+                self.registry.remove(old);
             }
         }
-        if let Some(node) = self.nodes.get(&node_id).cloned() {
-            self.registry.upsert(&node);
+        if let Some(node) = self.nodes.get(&node_id) {
+            self.registry.add(node);
         }
 
         Ok(WriteReceipt {
@@ -459,8 +462,9 @@ impl MemoryStore {
     }
 
     fn remove_node_by_id(&mut self, id: NodeId) -> Option<MemoryNode> {
+        let node = self.nodes.remove(&id)?;
+        self.registry.remove(&node);
         self.paths.retain(|_, mapped| *mapped != id);
-        self.registry.remove(id);
 
         for edge in self.outbound.remove(&id).unwrap_or_default() {
             if let Some(backlinks) = self.inbound.get_mut(&edge.target) {
@@ -475,18 +479,15 @@ impl MemoryStore {
         self.outbound.retain(|_, edges| !edges.is_empty());
         self.inbound.retain(|_, backlinks| !backlinks.is_empty());
 
-        let node = self.nodes.remove(&id);
-        if let Some(node) = &node {
-            for tag in &node.tags {
-                if let Some(bitmap) = self.tags.get_mut(tag) {
-                    bitmap.remove(id);
-                }
+        for tag in &node.tags {
+            if let Some(bitmap) = self.tags.get_mut(tag) {
+                bitmap.remove(id);
             }
-            self.tags.retain(|_, bitmap| !bitmap.is_empty());
         }
+        self.tags.retain(|_, bitmap| !bitmap.is_empty());
 
         self.remove_pending_for_source(id);
-        node
+        Some(node)
     }
 
     /// Read 1..N paths in one call, touching each found node.
@@ -534,6 +535,42 @@ impl MemoryStore {
     // ------------------------------------------------------------------
     // Persistence support (used by the storage layer for replay)
     // ------------------------------------------------------------------
+    pub(crate) fn next_id(&self) -> NodeId {
+        self.next_id
+    }
+
+    pub(crate) fn iter_nodes_by_path(&self) -> impl Iterator<Item = &MemoryNode> {
+        self.paths.values().filter_map(|id| self.nodes.get(id))
+    }
+
+    pub(crate) fn outbound_edge_count(&self) -> usize {
+        self.outbound.values().map(Vec::len).sum()
+    }
+
+    pub(crate) fn iter_outbound_edges(
+        &self,
+    ) -> impl Iterator<Item = (NodeId, NodeId, EdgeRelation, EdgeOrigin)> + '_ {
+        self.outbound.iter().flat_map(|(source, edges)| {
+            edges
+                .iter()
+                .map(move |edge| (*source, edge.target, edge.relation, edge.origin))
+        })
+    }
+
+    pub(crate) fn pending_count(&self) -> usize {
+        self.unresolved.values().map(SmallVec::len).sum()
+    }
+
+    pub(crate) fn iter_pending_links(
+        &self,
+    ) -> impl Iterator<Item = (&str, NodeId, EdgeRelation, EdgeOrigin)> + '_ {
+        self.unresolved.iter().flat_map(|(path, links)| {
+            links
+                .iter()
+                .map(move |link| (path.as_str(), link.source, link.relation, link.origin))
+        })
+    }
+
     /// Export authoritative state. Derived indexes are rebuilt on import.
     pub(crate) fn export_state(&self) -> StoreState {
         let mut nodes: Vec<MemoryNode> = self.nodes.values().cloned().collect();
@@ -651,6 +688,9 @@ impl MemoryStore {
                 self.remove_node_by_id(existing);
             }
         }
+        if let Some(old) = self.nodes.get(&id) {
+            self.registry.remove(old);
+        }
         if self.nodes.contains_key(&id) {
             let old_tags = self
                 .nodes
@@ -718,8 +758,8 @@ impl MemoryStore {
             }
         }
 
-        if let Some(node) = self.nodes.get(&id).cloned() {
-            self.registry.upsert(&node);
+        if let Some(indexed) = self.nodes.get(&id) {
+            self.registry.add(indexed);
         }
     }
 
@@ -776,7 +816,9 @@ impl MemoryStore {
             if let Some(old) = self.nodes.get_mut(&old_id) {
                 old.superseded_by = Some(new_id);
             }
-            self.registry.remove(old_id);
+            if let Some(old) = self.nodes.get(&old_id) {
+                self.registry.remove(old);
+            }
         }
     }
 
@@ -843,7 +885,7 @@ impl MemoryStore {
 
     /// Layer 1 overview for a prefix, evicting lazily expired nodes.
     pub fn overview(&mut self, prefix: Option<&str>, max_tags: usize, now: i64) -> Overview {
-        self.registry.overview(prefix, max_tags, now)
+        self.registry.overview(&self.nodes, prefix, max_tags, now)
     }
 
     /// Namespace-level counts for diagnostics.
@@ -1081,6 +1123,12 @@ impl MemoryStore {
 
     pub fn node_by_id(&self, id: NodeId) -> Option<&MemoryNode> {
         self.nodes.get(&id)
+    }
+
+    /// Dense node table, used by the registry tests for lazy expiry.
+    #[cfg(test)]
+    pub(crate) fn node_map(&self) -> &HashMap<NodeId, MemoryNode> {
+        &self.nodes
     }
 
     /// Iterate every node, in unspecified order.

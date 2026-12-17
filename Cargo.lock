@@ -881,6 +881,7 @@ dependencies = [
  "getrandom",
  "parking_lot",
  "postcard",
+ "rayon",
  "roaring",
  "serde",
  "serde_json",
