@@ -26,8 +26,9 @@ use tokio::io::{AsyncBufRead, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use crate::daemon::{self, DataDirLock};
 use crate::ipc::{self, Endpoint, IpcStream};
 use crate::model::{EdgeRelation, TtlTier};
+use crate::scope::Scope;
 use crate::storage::{PersistentStore, StorageConfig};
-use crate::{archive, maintenance, service};
+use crate::{archive, logging, maintenance, service};
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -38,6 +39,9 @@ pub struct Cli {
     /// Data directory (default: platform local data dir, or MEMENTOFS_DATA_DIR).
     #[arg(long, global = true, env = "MEMENTOFS_DATA_DIR", value_name = "DIR")]
     data_dir: Option<PathBuf>,
+    /// Contain this session to a virtual path prefix.
+    #[arg(long, global = true, env = "MEMENTOFS_SCOPE", value_name = "PATH", value_parser = parse_scope)]
+    scope: Option<Scope>,
     #[command(subcommand)]
     command: Command,
 }
@@ -273,6 +277,7 @@ pub async fn run() -> Result<(), BoxError> {
 
     let cli = Cli::parse();
     let data_dir = resolve_data_dir(cli.data_dir)?;
+    let scope = cli.scope;
 
     match cli.command {
         Command::Daemon { stop, log_file } => {
@@ -284,9 +289,9 @@ pub async fn run() -> Result<(), BoxError> {
         }
         Command::Mcp { standalone } => {
             if standalone {
-                run_standalone(data_dir).await?;
+                run_standalone(data_dir, scope).await?;
             } else {
-                run_bridge(data_dir).await?;
+                run_bridge(data_dir, scope).await?;
             }
         }
         Command::Call {
@@ -295,10 +300,24 @@ pub async fn run() -> Result<(), BoxError> {
             arg,
             pretty,
         } => {
-            run_call(&data_dir, &tool, arguments.as_deref(), &arg, pretty).await?;
+            run_call(
+                &data_dir,
+                &tool,
+                arguments.as_deref(),
+                &arg,
+                pretty,
+                scope.as_ref(),
+            )
+            .await?;
         }
         Command::Overview { prefix, json } => {
-            run_overview(&data_dir, prefix.as_deref(), output_mode(json)).await?;
+            run_overview(
+                &data_dir,
+                prefix.as_deref(),
+                output_mode(json),
+                scope.as_ref(),
+            )
+            .await?;
         }
         Command::Search {
             query,
@@ -320,11 +339,12 @@ pub async fn run() -> Result<(), BoxError> {
                 include_superseded,
                 limit,
                 output_mode(json),
+                scope.as_ref(),
             )
             .await?;
         }
         Command::Read { paths, json } => {
-            run_read(&data_dir, paths, output_mode(json)).await?;
+            run_read(&data_dir, paths, output_mode(json), scope.as_ref()).await?;
         }
         Command::Write {
             path,
@@ -350,6 +370,7 @@ pub async fn run() -> Result<(), BoxError> {
                 links,
                 supersedes,
                 output_mode(json),
+                scope.as_ref(),
             )
             .await?;
         }
@@ -367,11 +388,19 @@ pub async fn run() -> Result<(), BoxError> {
                 relation,
                 remove,
                 output_mode(json),
+                scope.as_ref(),
             )
             .await?;
         }
         Command::Forget { path, reason, json } => {
-            run_forget(&data_dir, &path, reason.as_deref(), output_mode(json)).await?;
+            run_forget(
+                &data_dir,
+                &path,
+                reason.as_deref(),
+                output_mode(json),
+                scope.as_ref(),
+            )
+            .await?;
         }
         Command::Tools { json } => run_tools(json)?,
         Command::Init => run_init(),
@@ -444,11 +473,12 @@ fn resolve_data_dir(flag: Option<PathBuf>) -> io::Result<PathBuf> {
         .ok_or_else(|| io::Error::other("cannot determine a local data directory; pass --data-dir"))
 }
 
-async fn run_standalone(data_dir: PathBuf) -> io::Result<()> {
+async fn run_standalone(data_dir: PathBuf, scope: Option<Scope>) -> io::Result<()> {
     daemon::ensure_data_dir(&data_dir)?;
     let _lock = DataDirLock::acquire(&data_dir)?;
     let (store, report) =
         PersistentStore::open(StorageConfig::new(&data_dir)).map_err(io::Error::other)?;
+    logging::init_audit(&data_dir.join("audit.log"))?;
     eprintln!(
         "mementofs mcp: standalone mode (snapshot: {}, replayed records: {})",
         report.snapshot_loaded, report.records_replayed
@@ -459,6 +489,7 @@ async fn run_standalone(data_dir: PathBuf) -> io::Result<()> {
         tokio::io::stdout(),
         shared.clone(),
         None,
+        scope,
     )
     .await;
     {
@@ -470,11 +501,20 @@ async fn run_standalone(data_dir: PathBuf) -> io::Result<()> {
     result
 }
 
-async fn run_bridge(data_dir: PathBuf) -> io::Result<()> {
+async fn run_bridge(data_dir: PathBuf, scope: Option<Scope>) -> io::Result<()> {
     daemon::ensure_data_dir(&data_dir)?;
     let endpoint = Endpoint::for_data_dir(&data_dir);
     let stream = ensure_daemon(&endpoint, &data_dir).await?;
-    let (reader, writer) = tokio::io::split(stream);
+    let (reader, mut writer) = tokio::io::split(stream);
+
+    if let Some(scope) = &scope {
+        let notification = json!({
+            "jsonrpc": "2.0",
+            "method": "mementofs/scope",
+            "params": { "scope": scope.as_str() }
+        });
+        ipc::write_message(&mut writer, &notification.to_string()).await?;
+    }
 
     let inbound = forward(tokio::io::stdin(), writer);
     let outbound = forward(reader, tokio::io::stdout());
@@ -570,9 +610,17 @@ async fn run_call(
     arguments: Option<&str>,
     overrides: &[String],
     pretty: bool,
+    scope: Option<&Scope>,
 ) -> Result<(), BoxError> {
     let arguments = build_arguments(arguments, overrides)?;
-    run_tool(data_dir, tool, arguments, OutputMode::Text { pretty }).await
+    run_tool(
+        data_dir,
+        tool,
+        arguments,
+        OutputMode::Text { pretty },
+        scope,
+    )
+    .await
 }
 
 async fn run_tool(
@@ -580,12 +628,22 @@ async fn run_tool(
     tool: &str,
     arguments: Value,
     mode: OutputMode,
+    scope: Option<&Scope>,
 ) -> Result<(), BoxError> {
     daemon::ensure_data_dir(data_dir)?;
     let endpoint = Endpoint::for_data_dir(data_dir);
     let stream = ensure_daemon(&endpoint, data_dir).await?;
     let (reader, mut writer) = tokio::io::split(stream);
     let mut reader = BufReader::new(reader);
+
+    if let Some(scope) = scope {
+        let notification = json!({
+            "jsonrpc": "2.0",
+            "method": "mementofs/scope",
+            "params": { "scope": scope.as_str() }
+        });
+        ipc::write_message(&mut writer, &notification.to_string()).await?;
+    }
 
     let initialize = json!({
         "jsonrpc": "2.0",
@@ -640,12 +698,13 @@ async fn run_overview(
     data_dir: &Path,
     prefix: Option<&str>,
     mode: OutputMode,
+    scope: Option<&Scope>,
 ) -> Result<(), BoxError> {
     let mut arguments = json!({});
     if let Some(prefix) = prefix {
         arguments["path_prefix"] = json!(prefix);
     }
-    run_tool(data_dir, "memento_overview", arguments, mode).await
+    run_tool(data_dir, "memento_overview", arguments, mode, scope).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -659,6 +718,7 @@ async fn run_search(
     include_superseded: bool,
     limit: Option<usize>,
     mode: OutputMode,
+    scope: Option<&Scope>,
 ) -> Result<(), BoxError> {
     let mut arguments = json!({});
     if let Some(query) = query {
@@ -682,11 +742,23 @@ async fn run_search(
     if let Some(limit) = limit {
         arguments["limit"] = json!(limit);
     }
-    run_tool(data_dir, "memento_search", arguments, mode).await
+    run_tool(data_dir, "memento_search", arguments, mode, scope).await
 }
 
-async fn run_read(data_dir: &Path, paths: Vec<String>, mode: OutputMode) -> Result<(), BoxError> {
-    run_tool(data_dir, "memento_read", json!({ "paths": paths }), mode).await
+async fn run_read(
+    data_dir: &Path,
+    paths: Vec<String>,
+    mode: OutputMode,
+    scope: Option<&Scope>,
+) -> Result<(), BoxError> {
+    run_tool(
+        data_dir,
+        "memento_read",
+        json!({ "paths": paths }),
+        mode,
+        scope,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -702,6 +774,7 @@ async fn run_write(
     links: Vec<String>,
     supersedes: Option<String>,
     mode: OutputMode,
+    scope: Option<&Scope>,
 ) -> Result<(), BoxError> {
     let mut arguments = json!({
         "path": path,
@@ -734,7 +807,7 @@ async fn run_write(
     if let Some(supersedes) = supersedes {
         arguments["supersedes_path"] = json!(supersedes);
     }
-    run_tool(data_dir, "memento_write", arguments, mode).await
+    run_tool(data_dir, "memento_write", arguments, mode, scope).await
 }
 
 async fn run_link(
@@ -744,6 +817,7 @@ async fn run_link(
     relation: EdgeRelation,
     remove: bool,
     mode: OutputMode,
+    scope: Option<&Scope>,
 ) -> Result<(), BoxError> {
     let arguments = json!({
         "source_path": source,
@@ -751,7 +825,7 @@ async fn run_link(
         "relation": relation,
         "remove": remove,
     });
-    run_tool(data_dir, "memento_link", arguments, mode).await
+    run_tool(data_dir, "memento_link", arguments, mode, scope).await
 }
 
 async fn run_forget(
@@ -759,12 +833,17 @@ async fn run_forget(
     path: &str,
     reason: Option<&str>,
     mode: OutputMode,
+    scope: Option<&Scope>,
 ) -> Result<(), BoxError> {
     let mut arguments = json!({ "path": path });
     if let Some(reason) = reason {
         arguments["reason"] = json!(reason);
     }
-    run_tool(data_dir, "memento_forget", arguments, mode).await
+    run_tool(data_dir, "memento_forget", arguments, mode, scope).await
+}
+
+fn parse_scope(value: &str) -> Result<Scope, String> {
+    Scope::parse(value).map_err(|error| error.to_string())
 }
 
 fn parse_ttl_tier(value: &str) -> Result<TtlTier, String> {
