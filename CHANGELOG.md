@@ -11,6 +11,17 @@ and the project adheres to [Semantic Versioning](https://semver.org/).
 
 - Scale harness (`tests/scale.rs`) with process RSS, realistic/adversarial corpora and
   persistence timings; findings in `docs/scale-decision.md`.
+- Background compaction in the daemon: snapshots are encoded outside the store lock and the
+  WAL is checkpointed up to the captured offset, preserving writes that arrive meanwhile.
+- Opt-in startup profiling (`MEMENTOFS_PROFILE_OPEN=1`).
+
+### Changed
+
+- Snapshots stream directly to disk in the existing v2 layout instead of cloning the whole
+  state and encoding it into one large buffer; backup rotation uses hard links when supported.
+- The BM25 index rebuild tokenizes nodes in parallel.
+- The directory/tag registry no longer mirrors each node's path and tags and no longer stores
+  a timestamp map per directory, cutting tracked memory per node substantially.
 
 ### Fixed
 

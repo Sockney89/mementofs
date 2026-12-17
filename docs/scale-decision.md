@@ -66,3 +66,41 @@ read-one 415 us) did not reproduce on a second run (28.9 us, 12.8 us) and are tr
 - Make startup cheap: persist the BM25/registry state, or build indexes lazily/incrementally
   instead of re-tokenizing every body on open.
 - Re-measure at 1M; then decide WAND based on the new common-term numbers.
+
+## 0.8 outcome (startup and storage work)
+
+Implemented:
+
+- Streaming snapshot encode/decode in the existing v2 layout: no full-state clone, no second
+  386 MB payload buffer, hard-linked backup rotation.
+- Background compaction in the daemon with WAL checkpointing: records appended after the captured
+  offset are preserved, and a stale job can never overwrite a newer snapshot.
+- Parallel BM25 rebuild (tokenization across nodes).
+- Registry refactor: no per-node path/tag mirror, compact roaring membership bitmap, and no
+  per-directory timestamp maps (lazy max recomputation).
+
+Re-measured on the same machine (realistic corpus, medians):
+
+| Metric | 100k 0.7 | 100k 0.8 | 1M 0.7 | 1M 0.8 |
+|---|---:|---:|---:|---:|
+| Tracked memory | 143 MB | 102 MB | 1.41 GB | 1.00 GB |
+| Process RSS | 246 MB | 182 MB | 2.71 GB | 1.98 GB |
+| Reopen | 4.3 s | 3.3 s | 55.5 s | ~42.5 s |
+| Snapshot | 626 ms | 1.3 s | 73.6 s | 11-41 s* |
+
+\* High variance because the 1M runs shared the machine with other work.
+
+Reassessment:
+
+- **Memory target met:** 1409 -> 1004 B/node at 1M (-29%) and RSS below 2 GB. Tiering and
+  compression stay deferred.
+- **Startup target not met:** 55.5 -> ~42.5 s. The 1M open profile is snapshot load 1.3 s,
+  `from_state` 14.0 s, BM25 rebuild 27.9 s, WAL replay 0.4 ms. The next step is a sharded, lazy or
+  persisted search index (and a cheaper state rebuild), not more snapshot tuning.
+- **Snapshot:** streaming trades some CPU for a much lower peak memory; the 100k foreground number
+  moved from 0.63 s to 1.32 s. Variance at 1M is too high to claim a precise win.
+- **Overview remains solved** (~83 us at 1M) and **common-term search remains ~1.9 s**, so WAND is
+  still a candidate after the startup work.
+- **Background compaction** is implemented and tested, including the stale-job/snapshot-generation
+  guard.
+

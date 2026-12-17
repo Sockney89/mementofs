@@ -21,6 +21,7 @@ Early development, but the initial roadmap is complete. **v0.6.0** covers milest
 - hardening: snapshot backups, hard-kill recovery and concurrency stress tests, same-user verification on both Unix and Windows IPC, and a benchmark suite
 - data protection: a poisoned-store safety state after WAL failures, optional node/WAL limits, portable JSONL export/import, passphrase-encrypted archives, `doctor`, `restore-backup` and `compact`
 - scale: an incremental directory/tag index (overview no longer scans the corpus), postings-driven BM25 with a bounded top-K heap, 100k-node benchmarks and a memory-footprint harness
+- storage performance (unreleased): streaming snapshots, hard-linked backups, background compaction with WAL checkpointing, parallel index rebuild, and a ~29% smaller registry footprint at 1M nodes
 - integration: dual-era MCP (`server/discover` and stateless 2026-07-28 requests alongside the legacy handshake), CLI argument helpers, tool listing, setup snippets, completions and a per-user service installer
 - operations: 0.6.0 release packaging, daemon file logging with rotation, service restart/log access, richer status, live doctor mode and friendly memory verbs
 
