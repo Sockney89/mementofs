@@ -251,6 +251,77 @@ fn doctor_switches_to_live_mode_while_running() {
 }
 
 #[test]
+fn duplicates_cluster_and_consolidate_draft() {
+    let dir = tempfile::tempdir().unwrap();
+    let _guard = DaemonGuard::new(dir.path());
+    for path in ["/projects/demo/a", "/projects/demo/b", "/projects/demo/c"] {
+        call_json(
+            dir.path(),
+            "memento_write",
+            &format!(
+                r#"{{"path":"{path}","title":"JWT token validation contract","summary":"RS256 bearer token validation rules and key rotation.","body":"Same body {path}","tags":["demo","duplicates"],"ttl_tier":"architectural"}}"#
+            ),
+        );
+    }
+    call_json(
+        dir.path(),
+        "memento_write",
+        r#"{"path":"/projects/demo/d","title":"Postgres pool","summary":"Migration and vacuum notes for the database.","body":"Different body","tags":["demo","db"],"ttl_tier":"sprint"}"#,
+    );
+    stop_and_wait(dir.path());
+
+    let output = cli_ok(&[
+        "--data-dir",
+        dir.path().to_str().unwrap(),
+        "duplicates",
+        "--clusters",
+        "--json",
+    ]);
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let clusters = report["clusters"].as_array().unwrap();
+    assert!(!clusters.is_empty());
+    assert!(clusters[0]["members"].as_array().unwrap().len() >= 2);
+
+    let output = cli_ok(&[
+        "--data-dir",
+        dir.path().to_str().unwrap(),
+        "consolidate",
+        "/projects/demo/a",
+        "--json",
+    ]);
+    let draft: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(draft["members"].as_array().unwrap().len() >= 2);
+    assert!(draft["draft"]["path"].is_string());
+    assert!(draft["draft"]["supersedes_path"].is_string());
+    assert!(draft["draft"]["body"].as_str().unwrap().chars().count() <= 1200);
+}
+
+#[cfg(not(feature = "local-embed"))]
+#[test]
+fn reindex_reports_a_missing_embedder_backend() {
+    let dir = tempfile::tempdir().unwrap();
+    let no_embedder = cli(&[
+        "--data-dir",
+        dir.path().to_str().unwrap(),
+        "reindex",
+        "--dry-run",
+    ]);
+    assert!(!no_embedder.status.success());
+    assert!(stderr(&no_embedder).contains("embedder"));
+
+    let not_compiled = cli(&[
+        "--data-dir",
+        dir.path().to_str().unwrap(),
+        "reindex",
+        "--embedder",
+        "local",
+        "--dry-run",
+    ]);
+    assert!(!not_compiled.status.success());
+    assert!(stderr(&not_compiled).contains("local-embed"));
+}
+
+#[test]
 fn version_matches_the_package() {
     let output = cli_ok(&["--version"]);
     let text = String::from_utf8_lossy(&output.stdout);

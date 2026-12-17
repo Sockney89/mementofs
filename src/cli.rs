@@ -25,8 +25,9 @@ use tokio::io::{AsyncBufRead, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 
 use crate::daemon::{self, DataDirLock};
 use crate::index::duplicates::{DuplicateOptions, find_duplicates};
+use crate::index::vector::Embedder;
 use crate::ipc::{self, Endpoint, IpcStream};
-use crate::model::{EdgeRelation, TtlTier};
+use crate::model::{EdgeRelation, MemoryNode, TtlTier};
 use crate::scope::Scope;
 use crate::storage::{PersistentStore, StorageConfig};
 use crate::{archive, logging, maintenance, service};
@@ -57,12 +58,24 @@ enum Command {
         /// Append daemon logs to this file instead of stderr.
         #[arg(long, value_name = "FILE")]
         log_file: Option<PathBuf>,
+        #[command(flatten)]
+        embedder: EmbedderArgs,
     },
     /// Speak MCP over stdio.
     Mcp {
         /// Run in-process instead of bridging to the shared daemon.
         #[arg(long)]
         standalone: bool,
+        #[command(flatten)]
+        embedder: EmbedderArgs,
+    },
+    /// Embed memories that are missing a vector (daemon must be stopped).
+    Reindex {
+        /// Only report how many memories need an embedding.
+        #[arg(long)]
+        dry_run: bool,
+        #[command(flatten)]
+        embedder: EmbedderArgs,
     },
     /// Call one MCP tool directly, e.g. `mementofs call memento_search '{"query":"jwt"}'`.
     Call {
@@ -226,6 +239,17 @@ enum Command {
         /// Maximum reported pairs.
         #[arg(long, default_value_t = 50)]
         limit: usize,
+        /// Print connected clusters instead of pairs.
+        #[arg(long)]
+        clusters: bool,
+        /// Machine-readable output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show a duplicate cluster and a merge draft for one memory (daemon stopped).
+    Consolidate {
+        /// A path that belongs to a duplicate cluster.
+        path: String,
         /// Machine-readable output.
         #[arg(long)]
         json: bool,
@@ -291,6 +315,82 @@ enum Command {
     },
 }
 
+#[derive(Debug, clap::Args)]
+struct EmbedderArgs {
+    /// Embedding backend: none, local or ollama.
+    #[arg(long, env = "MEMENTOFS_EMBEDDER", value_name = "BACKEND")]
+    embedder: Option<String>,
+    /// Embedding model name (backend-specific).
+    #[arg(long, env = "MEMENTOFS_EMBED_MODEL", value_name = "NAME")]
+    embed_model: Option<String>,
+    /// Directory for downloaded local models.
+    #[arg(long, env = "MEMENTOFS_MODEL_DIR", value_name = "DIR")]
+    model_dir: Option<PathBuf>,
+    /// Ollama endpoint.
+    #[arg(long, env = "MEMENTOFS_EMBED_URL", value_name = "URL")]
+    embed_url: Option<String>,
+    /// Ollama embedding dimensions (informational).
+    #[arg(long, env = "MEMENTOFS_EMBED_DIMENSIONS", value_name = "N")]
+    embed_dimensions: Option<usize>,
+}
+
+impl EmbedderArgs {
+    fn build(&self) -> Result<Option<Box<dyn Embedder>>, BoxError> {
+        let Some(name) = self.embedder.as_deref() else {
+            return Ok(None);
+        };
+        match name {
+            "none" => Ok(None),
+            "local" => {
+                #[cfg(feature = "local-embed")]
+                {
+                    let model = self
+                        .embed_model
+                        .as_deref()
+                        .unwrap_or(crate::index::vector::DEFAULT_LOCAL_MODEL);
+                    let embedder =
+                        crate::index::vector::FastEmbedder::new(model, self.model_dir.clone())?;
+                    Ok(Some(Box::new(embedder)))
+                }
+                #[cfg(not(feature = "local-embed"))]
+                {
+                    Err(io::Error::other(
+                        "this build was not compiled with the `local-embed` feature",
+                    )
+                    .into())
+                }
+            }
+            "ollama" => {
+                #[cfg(feature = "ollama")]
+                {
+                    let embedder = crate::index::vector::OllamaEmbedder::new(
+                        self.embed_url
+                            .clone()
+                            .unwrap_or_else(|| "http://127.0.0.1:11434".to_string()),
+                        self.embed_model
+                            .clone()
+                            .unwrap_or_else(|| "nomic-embed-text".to_string()),
+                        self.embed_dimensions.unwrap_or(768),
+                    );
+                    Ok(Some(Box::new(embedder)))
+                }
+                #[cfg(not(feature = "ollama"))]
+                {
+                    Err(
+                        io::Error::other("this build was not compiled with the `ollama` feature")
+                            .into(),
+                    )
+                }
+            }
+            other => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("unknown embedder `{other}` (none|local|ollama)"),
+            )
+            .into()),
+        }
+    }
+}
+
 #[derive(Debug, Subcommand)]
 enum ServiceAction {
     /// Install and start the per-user service.
@@ -317,19 +417,29 @@ pub async fn run() -> Result<(), BoxError> {
     let scope = cli.scope;
 
     match cli.command {
-        Command::Daemon { stop, log_file } => {
+        Command::Daemon {
+            stop,
+            log_file,
+            embedder,
+        } => {
             if stop {
                 daemon::stop(&data_dir).await?;
             } else {
-                daemon::run(data_dir, log_file).await?;
+                daemon::run(data_dir, log_file, embedder.build()?).await?;
             }
         }
-        Command::Mcp { standalone } => {
+        Command::Mcp {
+            standalone,
+            embedder,
+        } => {
             if standalone {
-                run_standalone(data_dir, scope).await?;
+                run_standalone(data_dir, scope, embedder.build()?).await?;
             } else {
                 run_bridge(data_dir, scope).await?;
             }
+        }
+        Command::Reindex { dry_run, embedder } => {
+            run_reindex(&data_dir, dry_run, embedder.build()?)?;
         }
         Command::Call {
             tool,
@@ -455,14 +565,17 @@ pub async fn run() -> Result<(), BoxError> {
             prefix,
             threshold,
             limit,
+            clusters,
             json,
         } => run_duplicates(
             &data_dir,
             prefix.as_ref().map(Scope::as_str),
             threshold,
             limit,
+            clusters,
             json,
         )?,
+        Command::Consolidate { path, json } => run_consolidate(&data_dir, &path, json)?,
         Command::Audit {
             prefix,
             limit,
@@ -530,11 +643,19 @@ fn resolve_data_dir(flag: Option<PathBuf>) -> io::Result<PathBuf> {
         .ok_or_else(|| io::Error::other("cannot determine a local data directory; pass --data-dir"))
 }
 
-async fn run_standalone(data_dir: PathBuf, scope: Option<Scope>) -> io::Result<()> {
+async fn run_standalone(
+    data_dir: PathBuf,
+    scope: Option<Scope>,
+    embedder: Option<Box<dyn Embedder>>,
+) -> io::Result<()> {
     daemon::ensure_data_dir(&data_dir)?;
     let _lock = DataDirLock::acquire(&data_dir)?;
-    let (store, report) =
-        PersistentStore::open(StorageConfig::new(&data_dir)).map_err(io::Error::other)?;
+    let config = StorageConfig::new(&data_dir);
+    let (store, report) = match embedder {
+        Some(embedder) => PersistentStore::open_with_embedder(config, embedder),
+        None => PersistentStore::open(config),
+    }
+    .map_err(io::Error::other)?;
     logging::init_audit(&data_dir.join("audit.log"))?;
     eprintln!(
         "mementofs mcp: standalone mode (snapshot: {}, replayed records: {})",
@@ -1009,6 +1130,7 @@ fn run_duplicates(
     prefix: Option<&str>,
     threshold: f32,
     limit: usize,
+    clusters: bool,
     as_json: bool,
 ) -> Result<(), BoxError> {
     daemon::ensure_data_dir(data_dir)?;
@@ -1031,6 +1153,23 @@ fn run_duplicates(
         report.nodes_checked,
         prefix.unwrap_or("/")
     );
+    if clusters {
+        if report.clusters.is_empty() {
+            println!("no duplicate clusters above similarity {threshold:.2}");
+        }
+        for cluster in &report.clusters {
+            println!(
+                "[{:.2}] {} members, shared: {}",
+                cluster.max_similarity,
+                cluster.members.len(),
+                cluster.shared_tokens.join(", ")
+            );
+            for member in &cluster.members {
+                println!("  {}  {}", member.path, member.title);
+            }
+        }
+        return Ok(());
+    }
     if report.pairs.is_empty() {
         println!("no duplicates above similarity {threshold:.2}");
     }
@@ -1045,6 +1184,143 @@ fn run_duplicates(
         println!("  {} / {}", pair.a.title, pair.b.title);
     }
     Ok(())
+}
+
+fn run_consolidate(data_dir: &Path, path: &str, as_json: bool) -> Result<(), BoxError> {
+    daemon::ensure_data_dir(data_dir)?;
+    let _lock = DataDirLock::acquire(data_dir)?;
+    let recovered = crate::storage::persistent::recover_in_memory(data_dir)?;
+    let now = crate::unix_now();
+    let report = find_duplicates(&recovered.store, &DuplicateOptions::default(), now);
+    let cluster = report
+        .clusters
+        .iter()
+        .find(|cluster| cluster.members.iter().any(|member| member.path == path))
+        .ok_or_else(|| {
+            io::Error::other(format!(
+                "no duplicate cluster contains `{path}`; run `mementofs duplicates --clusters`"
+            ))
+        })?;
+
+    let members: Vec<&MemoryNode> = cluster
+        .members
+        .iter()
+        .filter_map(|member| recovered.store.node_by_id(member.node_id))
+        .collect();
+    let primary = members
+        .iter()
+        .copied()
+        .max_by(|a, b| {
+            a.effective_importance(now)
+                .total_cmp(&b.effective_importance(now))
+        })
+        .expect("a cluster has members");
+    let others: Vec<&MemoryNode> = members
+        .iter()
+        .copied()
+        .filter(|node| node.id != primary.id)
+        .collect();
+
+    let mut tags: Vec<String> = Vec::new();
+    for member in &members {
+        for tag in &member.tags {
+            if !tags.contains(tag) {
+                tags.push(tag.clone());
+            }
+        }
+    }
+    tags.truncate(8);
+    if tags.len() < 2 {
+        tags.push("consolidated".to_string());
+    }
+
+    let mut body = members
+        .iter()
+        .map(|member| format!("## {}\n{}", member.path, member.body))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    if body.chars().count() > 1200 {
+        body = body.chars().take(1190).collect::<String>();
+        body.push_str("\n...(truncated)");
+    }
+
+    let draft = json!({
+        "path": primary.path,
+        "title": primary.title,
+        "summary": primary.summary,
+        "body": body,
+        "tags": tags,
+        "ttl_tier": highest_ttl_tier(&members),
+        "supersedes_path": others.first().map(|node| node.path.clone()),
+    });
+    let also_consider: Vec<&str> = others
+        .iter()
+        .skip(1)
+        .map(|node| node.path.as_str())
+        .collect();
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "max_similarity": cluster.max_similarity,
+                "shared_tokens": cluster.shared_tokens,
+                "members": members.iter().map(|node| json!({
+                    "path": node.path,
+                    "title": node.title,
+                    "summary": node.summary,
+                    "body": node.body,
+                    "tags": node.tags,
+                    "ttl_tier": node.ttl_tier,
+                    "effective_importance": node.effective_importance(now),
+                })).collect::<Vec<_>>(),
+                "draft": draft,
+                "also_consider_superseding": also_consider,
+            }))?
+        );
+        return Ok(());
+    }
+
+    println!(
+        "cluster: {} members, max similarity {:.2}",
+        members.len(),
+        cluster.max_similarity
+    );
+    for member in &members {
+        println!(
+            "\n### {} (imp {:.2}, {})\n{}\n{}",
+            member.path,
+            member.effective_importance(now),
+            member.ttl_tier.as_str(),
+            member.title,
+            member.body
+        );
+    }
+    println!(
+        "\n---\nDraft (save as draft.json):\n{}",
+        serde_json::to_string_pretty(&draft)?
+    );
+    if !also_consider.is_empty() {
+        println!("\nAlso consider superseding: {}", also_consider.join(", "));
+    }
+    println!("\nApply with: mementofs call memento_write @draft.json");
+    Ok(())
+}
+
+fn highest_ttl_tier(members: &[&MemoryNode]) -> TtlTier {
+    fn rank(tier: TtlTier) -> u8 {
+        match tier {
+            TtlTier::Ephemeral => 0,
+            TtlTier::Sprint => 1,
+            TtlTier::Architectural => 2,
+            TtlTier::Permanent => 3,
+        }
+    }
+    members
+        .iter()
+        .map(|node| node.ttl_tier)
+        .max_by_key(|tier| rank(*tier))
+        .unwrap_or(TtlTier::Sprint)
 }
 
 fn run_audit(
@@ -1075,6 +1351,23 @@ fn run_audit(
             println!("{}", serde_json::to_string(entry)?);
         }
     }
+    Ok(())
+}
+
+fn run_reindex(
+    data_dir: &Path,
+    dry_run: bool,
+    embedder: Option<Box<dyn Embedder>>,
+) -> Result<(), BoxError> {
+    let Some(embedder) = embedder else {
+        return Err(io::Error::other("set --embedder (or MEMENTOFS_EMBEDDER) to reindex").into());
+    };
+    daemon::ensure_data_dir(data_dir)?;
+    let _lock = DataDirLock::acquire(data_dir)?;
+    let (mut store, _) =
+        PersistentStore::open_with_embedder(StorageConfig::new(data_dir), embedder)?;
+    let missing = store.backfill_embeddings(crate::unix_now(), dry_run)?;
+    println!("{}", json!({ "missing": missing, "dry_run": dry_run }));
     Ok(())
 }
 

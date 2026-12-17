@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite, BufReader, BufWriter};
 use tokio::sync::Notify;
 
+use crate::index::vector::Embedder;
 use crate::ipc::{self, Endpoint, IpcListener, IpcStream};
 use crate::logging;
 use crate::mcp::{self, Session, SharedStore};
@@ -104,7 +105,11 @@ fn remove_discovery(data_dir: &Path) {
 }
 
 /// Run the daemon until SIGINT/SIGTERM or a `mementofs/shutdown` request.
-pub async fn run(data_dir: PathBuf, log_file: Option<PathBuf>) -> Result<(), BoxError> {
+pub async fn run(
+    data_dir: PathBuf,
+    log_file: Option<PathBuf>,
+    embedder: Option<Box<dyn Embedder>>,
+) -> Result<(), BoxError> {
     match &log_file {
         Some(path) => logging::init_file(path)?,
         None => logging::init_stderr(),
@@ -118,7 +123,10 @@ pub async fn run(data_dir: PathBuf, log_file: Option<PathBuf>) -> Result<(), Box
     let mut config = StorageConfig::new(&data_dir);
     // The daemon compacts in the background instead of inside requests.
     config.auto_compact = false;
-    let (store, report) = PersistentStore::open(config)?;
+    let (store, report) = match embedder {
+        Some(embedder) => PersistentStore::open_with_embedder(config, embedder)?,
+        None => PersistentStore::open(config)?,
+    };
     logging::log(format!(
         "mementofs daemon: listening on {} (snapshot: {}, replayed records: {}, truncated: {} bytes)",
         endpoint.describe(),

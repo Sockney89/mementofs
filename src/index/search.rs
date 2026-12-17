@@ -159,6 +159,16 @@ impl SearchEngine {
         self.vectors.to_state()
     }
 
+    /// Whether a node already has a persisted embedding.
+    pub fn has_vector(&self, id: NodeId) -> bool {
+        self.vectors.get(id).is_some()
+    }
+
+    /// Attach a precomputed embedding (reindex).
+    pub fn set_vector(&mut self, id: NodeId, vector: Vec<i8>) {
+        self.vectors.upsert(id, vector);
+    }
+
     /// Run a hybrid search and project hits to headers.
     pub fn search(
         &self,

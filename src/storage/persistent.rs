@@ -8,7 +8,7 @@ use crate::index::registry::Overview;
 use crate::index::search::{SearchEngine, SearchError, SearchHit, SearchQuery};
 use crate::index::vector::{EmbedError, Embedder};
 use crate::logging;
-use crate::model::{EdgeRelation, NodeId};
+use crate::model::{EdgeRelation, MemoryNode, NodeId};
 use crate::scope::Scope;
 use crate::store::{MemoryStore, ReadOutcome, StoreError, StoreState, WriteError, WriteReceipt};
 
@@ -635,6 +635,40 @@ impl PersistentStore {
         }
     }
 
+    /// Embed any nodes that are missing a vector and snapshot the result.
+    ///
+    /// A dry run only counts them. Embeddings are folded into the snapshot
+    /// rather than written to the WAL, so an interrupted run can be repeated.
+    pub fn backfill_embeddings(
+        &mut self,
+        now: i64,
+        dry_run: bool,
+    ) -> Result<usize, PersistentError> {
+        self.ensure_healthy()?;
+        let ids: Vec<NodeId> = self.store.iter_nodes().map(|node| node.id).collect();
+        let mut missing = 0;
+        for id in ids {
+            if self.search.has_vector(id) {
+                continue;
+            }
+            missing += 1;
+            if dry_run {
+                continue;
+            }
+            let Some(node) = self.store.node_by_id(id) else {
+                continue;
+            };
+            let text = embedding_text_for_node(node);
+            if let Some(vector) = self.search.embed(&text)? {
+                self.search.set_vector(id, vector);
+            }
+        }
+        if !dry_run {
+            self.snapshot(now)?;
+        }
+        Ok(missing)
+    }
+
     /// Flush pending touches, snapshot and finish cleanly.
     pub fn close(mut self, now: i64) -> Result<(), PersistentError> {
         self.snapshot(now)?;
@@ -715,6 +749,11 @@ fn apply_record(store: &mut MemoryStore, record: &WalRecord) {
 /// Text handed to the embedder for a write.
 fn embedding_text(input: &WriteInput) -> String {
     format!("{}\n{}\n{}", input.title, input.summary, input.body)
+}
+
+/// Text handed to the embedder for an existing node.
+fn embedding_text_for_node(node: &MemoryNode) -> String {
+    format!("{}\n{}\n{}", node.title, node.summary, node.body)
 }
 
 /// Keep the recovered vector map in sync with WAL records.

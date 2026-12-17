@@ -52,6 +52,15 @@ pub struct DuplicateReport {
     pub path_prefix: Option<String>,
     pub nodes_checked: usize,
     pub pairs: Vec<DuplicatePair>,
+    pub clusters: Vec<DuplicateCluster>,
+}
+
+/// A connected group of duplicate/similar memories.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct DuplicateCluster {
+    pub max_similarity: f32,
+    pub shared_tokens: Vec<String>,
+    pub members: Vec<DuplicateNode>,
 }
 
 /// Tuning for [`find_duplicates`].
@@ -214,12 +223,93 @@ pub fn find_duplicates(
             .then_with(|| a.b.path.cmp(&b.b.path))
     });
     pairs.truncate(options.limit);
+    let clusters = build_clusters(&nodes, &pairs);
 
     DuplicateReport {
         path_prefix: options.prefix.clone(),
         nodes_checked: nodes.len(),
         pairs,
+        clusters,
     }
+}
+
+fn find_root(parent: &mut [usize], mut index: usize) -> usize {
+    while parent[index] != index {
+        parent[index] = parent[parent[index]];
+        index = parent[index];
+    }
+    index
+}
+
+/// Group pair endpoints into connected clusters.
+fn build_clusters(nodes: &[&MemoryNode], pairs: &[DuplicatePair]) -> Vec<DuplicateCluster> {
+    let index: HashMap<&str, usize> = nodes
+        .iter()
+        .enumerate()
+        .map(|(index, node)| (node.path.as_str(), index))
+        .collect();
+    let mut parent: Vec<usize> = (0..nodes.len()).collect();
+
+    for pair in pairs {
+        let (Some(a), Some(b)) = (
+            index.get(pair.a.path.as_str()).copied(),
+            index.get(pair.b.path.as_str()).copied(),
+        ) else {
+            continue;
+        };
+        let root_a = find_root(&mut parent, a);
+        let root_b = find_root(&mut parent, b);
+        if root_a != root_b {
+            parent[root_a] = root_b;
+        }
+    }
+
+    let mut groups: HashMap<usize, Vec<usize>> = HashMap::new();
+    for member in 0..nodes.len() {
+        let root = find_root(&mut parent, member);
+        groups.entry(root).or_default().push(member);
+    }
+
+    let mut clusters: Vec<DuplicateCluster> = groups
+        .into_values()
+        .filter(|group| group.len() > 1)
+        .map(|mut group| {
+            group.sort_unstable();
+            let members: Vec<DuplicateNode> = group
+                .iter()
+                .map(|index| duplicate_node(nodes[*index]))
+                .collect();
+            let member_paths: HashSet<&str> =
+                members.iter().map(|member| member.path.as_str()).collect();
+
+            let mut max_similarity = 0.0f32;
+            let mut shared: HashSet<String> = HashSet::new();
+            for pair in pairs {
+                if member_paths.contains(pair.a.path.as_str())
+                    && member_paths.contains(pair.b.path.as_str())
+                {
+                    max_similarity = max_similarity.max(pair.similarity);
+                    shared.extend(pair.shared_tokens.iter().cloned());
+                }
+            }
+            let mut shared_tokens: Vec<String> = shared.into_iter().collect();
+            shared_tokens.sort();
+            shared_tokens.truncate(SHARED_TOKENS_IN_REPORT);
+
+            DuplicateCluster {
+                max_similarity,
+                shared_tokens,
+                members,
+            }
+        })
+        .collect();
+
+    clusters.sort_by(|a, b| {
+        b.max_similarity
+            .total_cmp(&a.max_similarity)
+            .then_with(|| a.members[0].path.cmp(&b.members[0].path))
+    });
+    clusters
 }
 
 fn pair(
@@ -324,6 +414,18 @@ mod tests {
                 .iter()
                 .all(|pair| pair.a.path != "/projects/demo/d" && pair.b.path != "/projects/demo/d")
         );
+        assert!(
+            report
+                .clusters
+                .iter()
+                .any(|cluster| cluster.members.len() >= 2)
+        );
+        assert!(report.clusters.iter().all(|cluster| {
+            cluster
+                .members
+                .iter()
+                .all(|member| member.path != "/projects/demo/d")
+        }));
     }
 
     #[test]

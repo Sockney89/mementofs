@@ -216,6 +216,87 @@ impl Embedder for OllamaEmbedder {
     }
 }
 
+/// Local ONNX embeddings via fastembed.
+///
+/// The underlying model needs `&mut` for inference, so it lives behind a mutex.
+#[cfg(feature = "local-embed")]
+pub struct FastEmbedder {
+    model: std::sync::Mutex<fastembed::TextEmbedding>,
+    dimensions: usize,
+    model_name: String,
+}
+
+/// Default local model (384 dimensions).
+#[cfg(feature = "local-embed")]
+pub const DEFAULT_LOCAL_MODEL: &str = "all-minilm-l6-v2";
+
+#[cfg(feature = "local-embed")]
+impl FastEmbedder {
+    /// Load (and download on first use) a local ONNX model.
+    pub fn new(
+        model_name: &str,
+        cache_dir: Option<std::path::PathBuf>,
+    ) -> Result<Self, EmbedError> {
+        let model = local_model(model_name)?;
+        let dimensions = fastembed::TextEmbedding::get_model_info(&model)
+            .map_err(|error| EmbedError::Backend(error.to_string()))?
+            .dim;
+        let mut options = fastembed::TextInitOptions::new(model);
+        options.show_download_progress = false;
+        if let Some(cache_dir) = cache_dir {
+            options.cache_dir = cache_dir;
+        }
+        let embedding = fastembed::TextEmbedding::try_new(options)
+            .map_err(|error| EmbedError::Backend(error.to_string()))?;
+        Ok(Self {
+            model: std::sync::Mutex::new(embedding),
+            dimensions,
+            model_name: model_name.to_string(),
+        })
+    }
+
+    pub fn model_name(&self) -> &str {
+        &self.model_name
+    }
+}
+
+#[cfg(feature = "local-embed")]
+impl Embedder for FastEmbedder {
+    fn dimensions(&self) -> usize {
+        self.dimensions
+    }
+
+    fn embed(&self, text: &str) -> Result<Vec<f32>, EmbedError> {
+        let mut model = self.model.lock().map_err(|_| {
+            EmbedError::Backend("local embedding model lock is poisoned".to_string())
+        })?;
+        let mut embeddings = model
+            .embed([text], None)
+            .map_err(|error| EmbedError::Backend(error.to_string()))?;
+        let embedding = embeddings.pop().ok_or_else(|| {
+            EmbedError::Backend("the local model returned no embedding".to_string())
+        })?;
+        if embedding.len() != self.dimensions {
+            return Err(EmbedError::Dimensions {
+                expected: self.dimensions,
+                got: embedding.len(),
+            });
+        }
+        Ok(embedding)
+    }
+}
+
+#[cfg(feature = "local-embed")]
+fn local_model(value: &str) -> Result<fastembed::EmbeddingModel, EmbedError> {
+    match value {
+        "all-minilm-l6-v2" | "AllMiniLML6V2" => Ok(fastembed::EmbeddingModel::AllMiniLML6V2),
+        "bge-small-en-v15" | "BGESmallENV15" => Ok(fastembed::EmbeddingModel::BGESmallENV15),
+        other => Err(EmbedError::Backend(format!(
+            "unsupported local embedding model `{other}` (all-minilm-l6-v2, bge-small-en-v15)"
+        ))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -276,5 +357,13 @@ mod tests {
         assert!((cosine_i8(&qa, &qb) - 1.0).abs() < 1e-6);
         assert!(cosine_i8(&qa, &qc) < cosine_i8(&qa, &qb));
         assert_eq!(embedder.dimensions(), 64);
+    }
+
+    #[cfg(feature = "local-embed")]
+    #[test]
+    fn local_model_names_are_validated() {
+        assert!(local_model("all-minilm-l6-v2").is_ok());
+        assert!(local_model("bge-small-en-v15").is_ok());
+        assert!(local_model("nope").is_err());
     }
 }
