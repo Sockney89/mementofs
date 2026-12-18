@@ -5,6 +5,22 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- Stability promise, on-disk format specification, error-code catalog and upgrade
+  guide under `docs/`.
+- Frozen format-v2 fixtures (`tests/fixtures/format-v2/`) with a compatibility
+  suite covering data-dir load, plain and encrypted import, torn-tail recovery
+  and clean rejection of a future version.
+- Frozen MCP tool-schema snapshot and JSON output contract tests.
+- Property-based tests for the contract validator, scopes, WAL replay, snapshot
+  loading and archive import.
+- Crash-window tests (snapshot installed without a WAL reset, rotated backups
+  before rename, writer errors) and an ignored soak harness.
+- The bridge now refuses a daemon whose internal IPC protocol differs.
+
 ## [0.10.0] - 2026-12-18
 
 ### Added

@@ -271,6 +271,10 @@ cargo check --features local-embed     # optional semantic backend
 - [`CHANGELOG.md`](CHANGELOG.md) -- release history
 - [`BENCHMARKS.md`](BENCHMARKS.md) -- benchmark methodology and results
 - [`docs/troubleshooting.md`](docs/troubleshooting.md) -- recovery and diagnostics
+- [`docs/stability.md`](docs/stability.md) -- what 1.0 keeps stable
+- [`docs/storage-format.md`](docs/storage-format.md) -- on-disk and archive formats
+- [`docs/upgrade.md`](docs/upgrade.md) -- upgrading, downgrading and the drill record
+- [`docs/errors.md`](docs/errors.md) -- error-code catalog
 - [`docs/lifecycle.md`](docs/lifecycle.md) -- memory hygiene and retention
 - [`docs/provenance.md`](docs/provenance.md) -- provenance design note for a future format v3
 - [`docs/scale-decision.md`](docs/scale-decision.md) -- 1M-node measurements and next steps
