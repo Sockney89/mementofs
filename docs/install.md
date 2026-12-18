@@ -33,6 +33,21 @@ Binaries are not code-signed. Windows SmartScreen and macOS Gatekeeper may warn 
 first run; use "More info -> Run anyway" / `xattr -d com.apple.quarantine` only after
 the checks above pass.
 
+## Code signing
+
+The binaries are not code-signed or notarized. This is a deliberate 1.0 decision:
+MementoFS is distributed through GitHub with `SHA256SUMS` and build-provenance
+attestations, which verify integrity and origin without a paid certificate.
+Signing mainly improves OS-level first-run UX, not the actual security guarantee.
+
+Revisit the decision if:
+
+- users report macOS/Windows download friction,
+- a free open-source signing route becomes available (for example SignPath), or
+- an Apple Developer account or Windows signing certificate is obtained.
+
+A signed release would still keep the checksums and attestations.
+
 ## From source
 
 Requires Rust 1.90+.

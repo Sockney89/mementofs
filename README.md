@@ -4,11 +4,11 @@ Local-only memory for AI coding agents: a virtual filesystem of atomic notes, a 
 
 MementoFS gives agents shared, cross-project long-term memory without a cloud database. Notes live at POSIX-like virtual paths, discovery uses a compact directory/tag registry, and search returns ranked headers instead of whole repositories. Everything runs on one machine under one user account.
 
-> **Latest release: v0.11.0.** Prebuilt binaries for Windows x86_64, Linux x86_64, macOS ARM and macOS Intel are attached to [GitHub Releases](https://github.com/Sockney89/mementofs/releases). The prebuilt binaries are the default feature set (lexical search); semantic embeddings are compile-time optional (see [Install](#install)). The core loop has been verified end to end in OpenCode across two independent project sessions -- see [`docs/dogfood.md`](docs/dogfood.md).
+> **Latest release: v0.12.0.** Prebuilt binaries for Windows x86_64, Linux x86_64, macOS ARM and macOS Intel are attached to [GitHub Releases](https://github.com/Sockney89/mementofs/releases). The prebuilt binaries are the default feature set (lexical search); semantic embeddings are compile-time optional (see [Install](#install)). The core loop has been verified end to end in OpenCode across two independent project sessions -- see [`docs/dogfood.md`](docs/dogfood.md).
 
 ## Status
 
-Pre-1.0. The specification's four-milestone roadmap is complete and **v0.11.0** is the latest release. The API and on-disk formats may still change before 1.0.
+Pre-1.0. The specification's four-milestone roadmap is complete and **v0.12.0** is the latest release. The API and on-disk formats may still change before 1.0.
 
 What is in the box:
 
