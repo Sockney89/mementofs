@@ -22,6 +22,11 @@ and the project adheres to [Semantic Versioning](https://semver.org/).
 - Declared MSRV is Rust 1.90, required by `roaring`/`fearless_simd`
   (`local-embed` needs 1.88).
 
+### Security
+
+- Updated `ctutils` to 0.4.9, fixing RUSTSEC-2026-0385 (branch-based mask
+  generation in a crypto dependency used by archive encryption).
+
 ## [0.11.0] - 2026-12-18
 
 ### Added
