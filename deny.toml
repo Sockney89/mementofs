@@ -4,18 +4,28 @@
 [advisories]
 version = 2
 yanked = "warn"
+ignore = [
+    # `paste` is unmaintained, not vulnerable. It only appears in the optional
+    # `local-embed` backend (tokenizers -> fastembed); revisit when fastembed updates.
+    "RUSTSEC-2024-0436",
+]
 
 [licenses]
 version = 2
 confidence-threshold = 0.8
+# The default feature graph does not use every optional backend's license.
+unused-allowed-license = "allow"
 allow = [
     "MIT",
     "Apache-2.0",
     "Apache-2.0 WITH LLVM-exception",
+    "BSD-3-Clause",
+    "ISC",
     "Unicode-3.0",
     "Zlib",
     "MPL-2.0",
     "Unlicense",
+    "CDLA-Permissive-2.0",
 ]
 
 [bans]
