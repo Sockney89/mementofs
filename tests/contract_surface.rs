@@ -78,9 +78,11 @@ fn mcp_tool_schemas_are_frozen() {
 
     let expected = std::fs::read_to_string(&path)
         .expect("missing tests/fixtures/mcp-tools.json (regenerate deliberately)");
+    // Compare values, not formatting: line endings differ between checkouts.
+    let actual: Value = serde_json::from_str(&actual).expect("tool definitions are valid JSON");
+    let expected: Value = serde_json::from_str(&expected).expect("fixture is valid JSON");
     assert_eq!(
-        actual.trim_end(),
-        expected.trim_end(),
+        actual, expected,
         "MCP tool schemas changed; update the fixture deliberately if this is intended"
     );
 }
