@@ -1,48 +1,45 @@
 # MementoFS
 
-Local-only, in-memory semantic graph filesystem for AI coding agents, exposed over MCP. Written in Rust.
+Local-only memory for AI coding agents: a virtual filesystem of atomic notes, a graph over them, and an MCP server. Written in Rust.
 
-MementoFS gives coding agents shared, cross-project long-term memory: atomic notes addressed by virtual POSIX-like paths, discovered through a compact registry and searched by header, without reading whole repositories into context.
+MementoFS gives agents shared, cross-project long-term memory without a cloud database. Notes live at POSIX-like virtual paths, discovery uses a compact directory/tag registry, and search returns ranked headers instead of whole repositories. Everything runs on one machine under one user account.
 
-> **Latest release: v0.9.0** -- local ONNX embeddings, duplicate consolidation and the memory-trust work, on top of the containment/lifecycle and storage/startup passes. Prebuilt binaries for Windows, Linux and macOS are attached to [GitHub Releases](https://github.com/Sockney89/mementofs/releases). The core loop has been verified end to end in OpenCode across two independent project sessions -- see [`docs/dogfood.md`](docs/dogfood.md).
+> **Latest release: v0.9.0.** Prebuilt binaries for Windows x86_64, Linux x86_64, macOS ARM and macOS Intel are attached to [GitHub Releases](https://github.com/Sockney89/mementofs/releases). The prebuilt binaries are the default feature set (lexical search); semantic embeddings are compile-time optional (see [Install](#install)). The core loop has been verified end to end in OpenCode across two independent project sessions -- see [`docs/dogfood.md`](docs/dogfood.md).
 
 ## Status
 
-Early development, but the initial roadmap is complete. **v0.9.0** covers milestones 1-4 of the specification plus the hardening, data-protection, scale, integration, containment, memory-trust and embedding passes:
+Pre-1.0. The specification's four-milestone roadmap is complete and **v0.9.0** is the latest release. The API and on-disk formats may still change before 1.0.
 
-- the domain model (`MemoryNode`, `TtlTier`, `EdgeRelation`)
-- strict write-time contract validation with structured error codes
-- the in-memory graph: virtual paths, typed edges, wikilink extraction, forward-link resolution, superseding, TTL expiry and sliding TTL
-- the tag bitmap registry and prefix overview summarizer
-- hydrated "Information Scent" rendering on read
-- durability: a CRC-framed append-only WAL, atomic binary snapshots, torn-tail recovery, batched touch flushing and automatic compaction
-- search: field-weighted BM25, tag/path/importance pre-filters, an optional i8 vector index, hybrid scoring and header-only projection; embeddings are persisted with the graph
-- the shared daemon, local IPC, MCP `stdio` server with the six `memento_*` tools, auto-daemon-spawn, `--standalone` mode and a direct CLI
-- hardening: snapshot backups, hard-kill recovery and concurrency stress tests, same-user verification on both Unix and Windows IPC, and a benchmark suite
-- data protection: a poisoned-store safety state after WAL failures, optional node/WAL limits, portable JSONL export/import, passphrase-encrypted archives, `doctor`, `restore-backup` and `compact`
-- scale: an incremental directory/tag index (overview no longer scans the corpus), postings-driven BM25 with a bounded top-K heap, 100k-node benchmarks and a memory-footprint harness
-- storage performance: streaming snapshots, hard-linked backups, background compaction with WAL checkpointing, parallel sharded index rebuild, bulk registry rebuild, and a ~29% smaller registry footprint at 1M nodes
-- integration: dual-era MCP (`server/discover` and stateless 2026-07-28 requests alongside the legacy handshake), CLI argument helpers, tool listing, setup snippets, completions and a per-user service installer
-- operations: release packaging, daemon file logging with rotation, service restart/log access, richer status, live doctor mode and friendly memory verbs
-- memory trust: read-only and write-budgeted sessions, unused-memory reports with opt-in pruning, lifecycle metadata in search/read envelopes, audit client/session ids, and a provenance design note
-- embeddings and consolidation: optional local ONNX embeddings (`local-embed`), Ollama CLI wiring, `reindex`, duplicate clusters and `consolidate` merge drafts
+What is in the box:
 
-The API and on-disk formats may still change before 1.0.
+- **Memory model:** atomic notes at validated virtual paths, typed graph edges, wikilinks, forward links, supersede chains, TTL tiers and sliding expiry.
+- **Discovery and search:** an incremental directory/tag registry for zero-traversal overviews, field-weighted BM25, an optional i8 vector index, hybrid ranking and header-only results.
+- **Durability:** a CRC-framed write-ahead log, atomic snapshots with rotating backups, torn-tail recovery, background compaction and a shared daemon over local IPC.
+- **Agent interfaces:** a dual-era MCP server (legacy handshake and stateless 2026-07-28) plus a direct CLI.
+- **Containment and trust:** opt-in path scopes, read-only sessions, per-session write budgets, an audit log, and read-only/lifecycle-aware result envelopes.
+- **Lifecycle:** namespace stats, duplicate clustering, consolidation drafts, unused-memory reports and opt-in pruning.
 
 ## Install
 
 ### Prebuilt binaries
 
-Download the archive for your platform from
-[GitHub Releases](https://github.com/Sockney89/mementofs/releases) -- Windows x86_64,
-Linux x86_64, macOS ARM or macOS Intel -- unpack it, and put `mementofs` on your `PATH`.
-Each release also publishes `SHA256SUMS`.
+Download the archive for your platform from [GitHub Releases](https://github.com/Sockney89/mementofs/releases), unpack it, and put `mementofs` on your `PATH`. Each release publishes `SHA256SUMS`.
+
+The release archives use the **default feature set**. Semantic search backends (`local-embed` for ONNX, `ollama`) are compile-time features and are **not** included; build from source if you want them.
 
 ### From source
 
 ```sh
+git clone https://github.com/Sockney89/mementofs
+cd mementofs
 cargo install --path .
+
+# Optional semantic backends:
+cargo install --path . --features local-embed   # ONNX; requires Rust 1.88+
+cargo install --path . --features ollama        # Ollama HTTP backend
 ```
+
+The default build supports Rust 1.85+. Only the `local-embed` feature needs 1.88+ (because of `ort`).
 
 ## Quick start
 
@@ -55,7 +52,7 @@ mementofs search first
 mementofs read /projects/demo/first
 ```
 
-For an always-on daemon:
+The first command that needs the shared daemon starts it automatically. For an always-on daemon:
 
 ```sh
 mementofs service install         # per-user systemd unit / launchd agent / logon task
@@ -63,59 +60,100 @@ mementofs service status
 mementofs logs --lines 50
 ```
 
-The data directory is `--data-dir <DIR>` or `MEMENTOFS_DATA_DIR`, defaulting to the platform
-local data directory (`%LOCALAPPDATA%\mementofs` on Windows, `~/.local/share/mementofs` on Linux,
-`~/Library/Application Support/mementofs` on macOS).
+## Agent interfaces
 
-## CLI
+### MCP
+
+`mementofs mcp` speaks MCP over stdio and bridges to the shared daemon; `mementofs mcp --standalone` runs the server in-process. The server is dual-era: it answers the 2026-07-28 `server/discover` probe and serves stateless modern requests, while older clients use the `initialize` handshake.
+
+For OpenCode, copy [`examples/opencode.json`](examples/opencode.json) into your configuration (`mcp.servers`) and [`examples/AGENTS.md`](examples/AGENTS.md) into your project instructions.
+
+### CLI
+
+`mementofs call` and the friendly verbs let any agent with a shell use the memory without registering an MCP server:
 
 ```sh
-mementofs [--data-dir DIR] [--scope PATH] [--read-only] [--max-writes N] <command>
-mementofs daemon [--stop] [--log-file FILE]     # shared daemon
-mementofs mcp [--standalone]                    # MCP over stdio (bridge or in-process)
-mementofs call <tool> [json] [--arg k=v ...]    # generic tool call; @file or - for stdin
+mementofs call memento_search '{"query":"jwt"}'
+mementofs call memento_write --arg path=/projects/demo/a --arg title=Demo \
+  --arg summary="A long enough summary." --arg body=body \
+  --arg 'tags=["demo","x"]' --arg ttl_tier=sprint
+mementofs search jwt --tags-all auth
+mementofs write --path /projects/demo/a --title Demo \
+  --summary "A long enough summary." --body body --tags demo,auth --ttl-tier sprint
+mementofs read /projects/demo/a
+```
+
+Global flags (also available as `MEMENTOFS_*` environment variables):
+
+```text
+--data-dir DIR     data directory
+--scope PATH       contain the session to a virtual path prefix
+--read-only        reject every mutating tool
+--max-writes N     allow N successful mutations per session
+```
+
+A one-shot `call` or verb is its own session, so `--max-writes` mainly matters for long-lived MCP sessions.
+
+## CLI reference
+
+```sh
+mementofs daemon [--stop] [--log-file FILE] [--embedder ...] [--embed-model NAME] [--model-dir DIR] [--embed-url URL]
+mementofs mcp [--standalone] [--embedder ...]      # embedder flags apply to --standalone
+mementofs call <tool> [json] [--arg k=v ...] [--pretty]
 mementofs overview | search | read | write | link | forget
-mementofs tools [--json] | init | completions <shell>
-mementofs service install|uninstall|restart|status
-mementofs status [--json] | logs [--lines N] [--follow]
+mementofs tools [--json]
+mementofs init
+mementofs completions <shell>
+mementofs service install [--dry-run] | uninstall | restart | status
+mementofs status [--json]
+mementofs logs [--lines N] [--follow]
 mementofs stats [--prefix PATH] [--json]
 mementofs duplicates [--prefix PATH] [--threshold F] [--clusters] [--json]
 mementofs unused [--prefix PATH] [--older-than DAYS] [--json]
 mementofs consolidate <PATH> [--json]
 mementofs audit [--prefix PATH] [--limit N] [--json]
-mementofs reindex [--dry-run] [--embedder local|ollama]
-mementofs export | import | doctor | restore-backup | compact
+mementofs reindex [--dry-run] [--embedder ...]
+mementofs export --out FILE [--encrypt]
+mementofs import --in FILE [--force]
+mementofs doctor [--json]
+mementofs restore-backup <N> --yes [--keep-wal]
+mementofs compact [--purge-expired] [--purge-superseded-older-than DAYS] [--purge-unread-older-than DAYS] [--dry-run]
 ```
 
-`mementofs call` and the friendly verbs are the no-MCP-registration interface: any agent with a
-shell can use the memory. `mementofs mcp` gives MCP clients the same six tools over stdio.
+## How it works
 
-## OpenCode setup
+- **Notes:** every memory has a path, title, 1-line summary, body (max 1200 chars), 2-8 tags, a TTL tier and an importance. Writes are validated before they touch the graph, and errors carry stable codes plus a remediation hint.
+- **Discovery:** `memento_overview` reads the incremental directory/tag registry, so its cost does not grow with the number of memories.
+- **Search:** `memento_search` pre-filters with tag bitmaps and path prefixes, ranks with BM25 (and cosine when an embedder is configured), folds in effective importance, and returns headers only.
+- **Graph:** typed edges, `[[/virtual/path]]` wikilinks, forward links that resolve when the target appears, supersede links, and hydrated "Information Scent" (linked paths with importance, TTL and summaries) on read.
+- **Durability:** mutations go to a WAL, snapshots compact it, and one daemon owns the data directory under an exclusive lock.
 
-Copy [`examples/opencode.json`](examples/opencode.json) into your OpenCode configuration and [`examples/AGENTS.md`](examples/AGENTS.md) into your project's agent instructions. OpenCode V2 expects MCP servers under `mcp.servers`. MementoFS is dual-era: it answers the 2026-07-28 `server/discover` probe and serves stateless modern requests, while older clients keep using the `initialize` handshake.
+## Configuration
 
-For an always-on daemon, `mementofs service install` registers a per-user service (systemd user unit, launchd agent, or Windows logon task); `--dry-run` prints exactly what it would write or execute.
+The data directory is `--data-dir <DIR>` or `MEMENTOFS_DATA_DIR`, defaulting to the platform local data directory:
 
-## What works today
+- Windows: `%LOCALAPPDATA%\mementofs`
+- Linux: `~/.local/share/mementofs`
+- macOS: `~/Library/Application Support/mementofs`
 
-- `memento_write`-style writes are validated before touching the graph: path shape, body/summary/title lengths, tag normalization, mandatory TTL tier and importance bounds. Every violation is returned at once with a remediation hint.
-- `[[/virtual/path]]` wikilinks are extracted from bodies and resolved immediately or when the target appears later.
-- Nodes can supersede older nodes; superseded nodes are hidden from the overview and flagged with a banner when read.
-- Expired nodes are filtered out; reads reinforce access and extend TTL within the tier's horizon.
-- The overview groups active nodes by directory prefix with counts, latest update and top tags, maintained incrementally so its cost does not grow with the corpus.
-- Mutations are appended to a WAL as CRC-checked frames and replayed on startup; snapshots compact the WAL atomically.
-- Search pre-filters with tag bitmaps and path prefixes, ranks with BM25 (and cosine when an embedder is configured), folds in effective importance, and returns headers only.
-- One daemon serves many concurrent MCP sessions; a second daemon on the same data directory is refused by an exclusive lock.
-- A storage failure poisons the store: it refuses further operations and the daemon stops, so no write is acknowledged without a durable WAL record.
-- Optional `StorageConfig::max_nodes` / `max_wal_bytes` caps reject growth before it exhausts the disk.
-- `mementofs export` / `import` move memories as portable JSONL; `--encrypt` uses a passphrase from `MEMENTOFS_PASSPHRASE` (Argon2id + XChaCha20-Poly1305).
-- `mementofs doctor` verifies snapshot, WAL and backups; `restore-backup` restores a retained snapshot; `compact` purges selected memories and checkpoints the WAL.
+### Embedders (optional)
 
-## MCP tools
+Semantic search needs a backend compiled in and configured on the daemon:
 
-`memento_overview`, `memento_search`, `memento_read`, `memento_write`, `memento_link`, `memento_forget`; schemas and behavior are defined in [`MEMENTOFS_SPEC.md`](MEMENTOFS_SPEC.md) section 9. The server speaks both MCP eras: the legacy `initialize` handshake and the stateless 2026-07-28 revision (`server/discover`, per-request `_meta`, `resultType`).
+```sh
+mementofs daemon --embedder local --model-dir ~/.cache/mementofs/models
+mementofs daemon --embedder ollama --embed-url http://127.0.0.1:11434 --embed-model nomic-embed-text
+mementofs reindex --embedder local --model-dir ~/.cache/mementofs/models
+```
 
-## Containment
+- `local`: ONNX via the `local-embed` feature; default model `all-minilm-l6-v2` (384 dimensions), downloaded on first use.
+- `ollama`: the `ollama` feature; `--embed-dimensions` is informational.
+- Matching environment variables: `MEMENTOFS_EMBEDDER`, `MEMENTOFS_EMBED_MODEL`, `MEMENTOFS_MODEL_DIR`, `MEMENTOFS_EMBED_URL`, `MEMENTOFS_EMBED_DIMENSIONS`.
+- `reindex` embeds memories written before the backend was enabled.
+
+Embedding backends are optional; BM25 works with zero configuration. The Rust crate also exposes `StorageConfig` for embedders that need custom compaction thresholds or node/WAL limits; the CLI uses the defaults.
+
+## Containment and session policy
 
 An opt-in scope keeps an agent session inside one virtual namespace:
 
@@ -125,58 +163,47 @@ mementofs --scope /projects/purchase-rw search jwt
 MEMENTOFS_SCOPE=/projects/purchase-rw mementofs read /projects/purchase-rw/overview
 ```
 
-- The daemon enforces it per connection: writes, reads, links, forgets, supersedes targets and wikilink targets must be inside; search and overview default to the scope.
-- Cross-scope scent links are hidden from reads.
-- `audit.log` in the data directory records each tool call (scope, tool, path-like fields, outcome); it never records bodies or summaries.
+- The daemon enforces it per connection: writes, reads, links, forgets, supersede targets and wikilink targets must be inside; search and overview default to the scope.
+- Cross-scope scent links are hidden from reads; a superseded replacement outside the scope is announced without its path or summary.
+- `--read-only` rejects every mutating tool. `--max-writes N` allows N successful mutations per session.
+- `audit.log` in the data directory records each tool call (timestamp, scope, tool, path-like fields, outcome, client/session id) and never bodies or summaries. It rotates at 5 MiB.
 
-This is a guardrail, not an authorization boundary: a same-user process can connect without a scope or choose another one. Real isolation means a separate OS user and data directory. The default remains unscoped. `--read-only` rejects every mutating tool, and `--max-writes N` allows N successful mutations per session; both are passed to the daemon as session policy, and neither is authentication.
+This is a guardrail, not an authorization boundary: a same-user process can connect without a scope or choose another one. Real isolation means a separate OS user and data directory. The default is unscoped.
 
 ## Memory lifecycle
 
 ```sh
 mementofs stats --prefix /projects/purchase-rw --json
-mementofs duplicates --threshold 0.8
 mementofs duplicates --clusters
 mementofs consolidate /projects/purchase-rw/overview/project-overview
 mementofs audit --limit 50
 mementofs unused --older-than 30
-mementofs doctor --json                 # daemon stopped: checks integrity too
 mementofs compact --dry-run
 mementofs compact --purge-expired --purge-superseded-older-than 90 --purge-unread-older-than 30
 ```
 
-`stats` reports active/expired/superseded nodes, tags, edges and pending links per namespace.
-`duplicates` finds identical and near-duplicate headers (no automatic merging). `unused` lists
-never-read memories older than N days, and `compact --purge-unread-older-than` removes them only
-when asked. `audit` summarizes the containment audit log. `doctor` now checks graph invariants in
-addition to file checksums.
-See [`docs/lifecycle.md`](docs/lifecycle.md) for the monthly routine, interpretation and retention
-guidance.
+- `stats`: active/expired/superseded nodes, tags, edges and pending links per namespace (live or offline).
+- `duplicates`: identical and near-duplicate headers, as pairs or clusters. Nothing is merged automatically.
+- `consolidate`: for one cluster, prints member bodies and a merge draft (primary path, tags, TTL tier, `supersedes_path`) to save and apply with `mementofs call memento_write @draft.json`.
+- `unused`: never-read memories older than N days. Removal only via `compact --purge-unread-older-than`.
+- `compact`: purge selected memories and checkpoint the WAL. Every destructive flag is explicit; `--dry-run` shows counts first.
 
-## Search
+See [`docs/lifecycle.md`](docs/lifecycle.md) for the routine, interpretation and retention guidance.
 
-`SearchEngine` implements the specification's two-stage Layer 2 lookup: a bitmap/tag + path-prefix + expiry/supersede pre-filter, then scoring.
+## Durability, backups and security
 
-- Lexical: BM25 (`k1 = 1.2`, `b = 0.75`) with field boosts title 3.0, tags 2.5, summary 2.0, body 1.0; raw scores are normalized as `raw / (raw + 1)`.
-- Semantic (optional): an `Embedder` produces vectors that are L2-normalized, quantized to i8 and compared by cosine similarity. A deterministic `MockEmbedder` ships for tests. Backends: `--embedder local` (ONNX via the `local-embed` feature, default model `all-minilm-l6-v2`) or `--embedder ollama` (the `ollama` feature), configured on the daemon with `--embed-model`, `--model-dir` and `--embed-url` (or the matching `MEMENTOFS_*` environment variables). `mementofs reindex` embeds notes written before the backend was enabled.
-- Ranking: `0.45·semantic + 0.35·lexical + 0.20·importance`, or `0.75·lexical + 0.25·importance` when running lexical-only.
-- Results are projected to headers (path, title, summary, tags, TTL, importance, updated_at, edge count) and never include bodies.
-- Lexical scoring walks only the postings of the query terms and keeps a bounded top-K heap; hybrid mode still visits the candidate set to compute cosine similarity.
+Every mutation is a versioned, CRC32-checked WAL frame; a frame carries all records of one logical mutation. Snapshots stream to a temporary file, are fsynced and atomically renamed over `snapshot.bin`, after which the WAL is checkpointed. The daemon compacts in the background when the WAL exceeds 16 MiB or 10,000 records, and on clean shutdown. A torn or corrupt WAL tail is truncated to its last valid frame on startup and reported.
 
-## Durability and local security
+### Backups, export and recovery
 
-Every mutation is recorded in `wal.log` as a versioned, CRC32-checked frame (one frame per logical mutation, so multi-record operations are atomic). Snapshots are written to a temporary file, fsynced and atomically renamed over `snapshot.bin`; the WAL is then reset. Compaction runs when the WAL exceeds 16 MiB or 10,000 records, and on clean shutdown. On startup a torn or corrupt WAL tail is truncated to its last valid frame and reported. The WAL and snapshot formats are versioned but may still change before 1.0.
+- `mementofs export --out <file>` writes a portable JSONL archive (nodes, edges, pending links, vectors) with the daemon stopped. `--encrypt` protects it with `MEMENTOFS_PASSPHRASE` (Argon2id + XChaCha20-Poly1305). `mementofs import --in <file>` restores it (`--force` overwrites a non-empty data directory).
+- Each compaction keeps previous snapshots as `snapshot.bin.1`, `snapshot.bin.2`, ... (two by default). `mementofs restore-backup N --yes` archives the current snapshot/WAL and restores backup N; memories newer than that backup are lost.
+- `mementofs doctor --json` verifies snapshot, WAL and backup checksums, and checks graph invariants when the daemon is stopped (live mode reports running stats only).
+- A corrupt `snapshot.bin` is a hard error, never a silent reset. Keep an export off the machine if the memories matter.
 
-The daemon listens only on a per-user local endpoint: a Unix domain socket (0600, peer uid checked) on Unix, or a named pipe (client SID checked against the daemon's user) on Windows. There is no network listener. Other OS users are kept out by the OS; processes running as the same user are inside the trust boundary. The live data directory is not encrypted at rest (use OS full-disk encryption); encrypted *exports* are available for copies that leave the machine. A same-user rogue process cannot be fully defended against by any local design.
+### Security boundary
 
-### Backup, export and recovery
-
-- `mementofs export --out <file>` writes a portable JSONL archive (nodes, edges, pending links, vectors) while the daemon is stopped. `--encrypt` protects it with `MEMENTOFS_PASSPHRASE` (Argon2id key derivation, XChaCha20-Poly1305); `mementofs import --in <file>` restores it (add `--force` to overwrite a non-empty data directory).
-- Each compaction keeps the previous snapshots as `snapshot.bin.1`, `snapshot.bin.2`, ... (two by default, `StorageConfig::snapshot_backups`). `mementofs restore-backup N --yes` archives the current snapshot/WAL and restores backup N; expect to lose memories newer than that backup.
-- `mementofs doctor --json` verifies snapshot, WAL and backup checksums without modifying anything.
-- `mementofs compact [--purge-expired] [--purge-superseded-older-than DAYS] [--dry-run]` applies memory hygiene and checkpoints the WAL.
-
-A corrupt `snapshot.bin` is a hard error, never a silent reset. Keep a copy of exports off the machine if the memories matter.
+The daemon listens only on a per-user local endpoint: a Unix domain socket (0600, peer uid checked) on Unix, or a named pipe (client SID checked against the daemon's user) on Windows. There is no network listener. Other OS users are kept out by the OS; same-user processes are inside the trust boundary. The live data directory is not encrypted at rest (use OS full-disk encryption); encrypted exports cover copies that leave the machine. No local design can fully defend against a rogue same-user process.
 
 ## Benchmarks
 
@@ -185,23 +212,24 @@ cargo bench                                        # in-process store/search/per
 cargo test --release --test mcp_e2e ipc_latency -- --ignored --nocapture   # IPC round trips
 ```
 
-Criterion measures the in-memory store, BM25/hybrid search and WAL/snapshot paths. The ignored latency harness reports median/p95/max for 1 and 4 concurrent MCP clients. Results are hardware-specific and are deliberately not asserted against the specification's targets; the 5 ms figure remains a target to be measured, not a claim. Current numbers and methodology: [`BENCHMARKS.md`](BENCHMARKS.md).
+Results are hardware-specific and deliberately not asserted against the specification's targets. The 5 ms IPC figure is a target that the current harness meets at p95 on one machine -- not a guarantee. Current numbers and methodology: [`BENCHMARKS.md`](BENCHMARKS.md).
 
-## What we're aiming for (goals, not promises)
+## Goals
 
-- Long-term cross-project memory for coding agents without cloud databases
-- Zero-traversal discovery through a virtual path tree
-- Compact, validated atomic notes with annotated graph links
-- RAM-speed reads backed by a durable write-ahead log
+We are aiming for:
 
-These are design goals. Nothing here is a guarantee of performance, stability or API shape. The figures in the specification (sub-millisecond reads, ~1.2 GB at 10^6 nodes, overviews under 150 tokens) are **targets to be measured**, not benchmark results.
+- long-term cross-project memory for coding agents without cloud databases,
+- zero-traversal discovery through a virtual path tree,
+- compact, validated atomic notes with annotated graph links,
+- RAM-speed reads backed by a durable write-ahead log.
 
-## Not yet implemented
+These are goals, not promises. The specification's figures (sub-millisecond reads, ~1.2 GB at 10^6 nodes, overviews under 150 tokens) are targets to be measured; the 1M-node measurements are documented in [`docs/scale-decision.md`](docs/scale-decision.md).
 
-- ONNX / `fastembed` local embedding backend (the Ollama backend exists behind the `ollama` feature)
-- App-level encryption at rest
-- Body offloading / memory tiering, and WAND-style pruning for queries that match most nodes
-- Daemon idle timeout (an auto-started daemon runs until stopped or rebooted)
+Not yet implemented:
+
+- app-level encryption at rest,
+- body offloading / memory tiering, and WAND-style pruning for queries that match most nodes,
+- a daemon idle timeout (an auto-started daemon runs until stopped or rebooted).
 
 ## Architecture
 
@@ -219,15 +247,15 @@ The daemon owns the authoritative in-memory graph and the exclusive data-directo
 
 ```sh
 cargo build
-cargo test
+cargo test --tests
 cargo clippy --all-targets -- -D warnings
 cargo fmt --all -- --check
+cargo check --features local-embed     # optional semantic backend
 ```
 
 ## Documentation
 
-The technical specification is the source of truth for the design: [`MEMENTOFS_SPEC.md`](MEMENTOFS_SPEC.md).
-
+- [`MEMENTOFS_SPEC.md`](MEMENTOFS_SPEC.md) -- technical specification (source of truth for the design)
 - [`CHANGELOG.md`](CHANGELOG.md) -- release history
 - [`BENCHMARKS.md`](BENCHMARKS.md) -- benchmark methodology and results
 - [`docs/troubleshooting.md`](docs/troubleshooting.md) -- recovery and diagnostics
