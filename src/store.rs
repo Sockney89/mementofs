@@ -403,10 +403,10 @@ impl MemoryStore {
             superseded = Some(old_path.clone());
         }
 
-        if let Some(old_path) = &superseded {
-            if let Some(old) = self.paths.get(old_path).and_then(|id| self.nodes.get(id)) {
-                self.registry.remove(old);
-            }
+        if let Some(old_path) = &superseded
+            && let Some(old) = self.paths.get(old_path).and_then(|id| self.nodes.get(id))
+        {
+            self.registry.remove(old);
         }
         if let Some(node) = self.nodes.get(&node_id) {
             self.registry.add(node);
@@ -741,10 +741,10 @@ impl MemoryStore {
     ) {
         let id = node.id;
 
-        if let Some(existing) = self.paths.get(&node.path).copied() {
-            if existing != id {
-                self.remove_node_by_id(existing);
-            }
+        if let Some(existing) = self.paths.get(&node.path).copied()
+            && existing != id
+        {
+            self.remove_node_by_id(existing);
         }
         if let Some(old) = self.nodes.get(&id) {
             self.registry.remove(old);
@@ -1196,16 +1196,16 @@ impl MemoryStore {
             }
         }
 
-        if let Some(max_node_id) = self.nodes.keys().copied().max() {
-            if self.next_id <= max_node_id {
-                push_issue(
-                    &mut issues,
-                    IntegrityIssue::NextIdTooSmall {
-                        next_id: self.next_id,
-                        max_node_id,
-                    },
-                );
-            }
+        if let Some(max_node_id) = self.nodes.keys().copied().max()
+            && self.next_id <= max_node_id
+        {
+            push_issue(
+                &mut issues,
+                IntegrityIssue::NextIdTooSmall {
+                    next_id: self.next_id,
+                    max_node_id,
+                },
+            );
         }
 
         issues

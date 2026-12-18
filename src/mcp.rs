@@ -306,18 +306,18 @@ fn call_tool(
                 .to_string(),
             ));
         }
-        if let Some(budget) = &session.write_budget {
-            if budget.remaining == 0 {
-                return Err(ToolFailure::Tool(
-                    json!({
-                        "code": "ERR_WRITE_BUDGET_EXHAUSTED",
-                        "message": "the session write budget is exhausted",
-                        "limit": budget.limit,
-                        "remaining": 0
-                    })
-                    .to_string(),
-                ));
-            }
+        if let Some(budget) = &session.write_budget
+            && budget.remaining == 0
+        {
+            return Err(ToolFailure::Tool(
+                json!({
+                    "code": "ERR_WRITE_BUDGET_EXHAUSTED",
+                    "message": "the session write budget is exhausted",
+                    "limit": budget.limit,
+                    "remaining": 0
+                })
+                .to_string(),
+            ));
         }
     }
 

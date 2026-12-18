@@ -368,10 +368,10 @@ impl RegistryIndex {
     fn rebuild_expiries(&mut self, nodes: &HashMap<NodeId, MemoryNode>) {
         self.expiries.clear();
         for id in &self.indexed {
-            if let Some(node) = nodes.get(&id) {
-                if let Some(expires) = node.expires_at {
-                    self.expiries.entry(expires).or_default().push(id);
-                }
+            if let Some(node) = nodes.get(&id)
+                && let Some(expires) = node.expires_at
+            {
+                self.expiries.entry(expires).or_default().push(id);
             }
         }
     }

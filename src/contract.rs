@@ -186,11 +186,11 @@ pub fn validate(input: &WriteInput) -> Result<ValidatedWrite, Vec<ContractError>
         error.field = "links.target_path";
         errors.push(error);
     }
-    if let Some(supersedes) = &input.supersedes_path {
-        if let Some(mut error) = path_error(supersedes) {
-            error.field = "supersedes_path";
-            errors.push(error);
-        }
+    if let Some(supersedes) = &input.supersedes_path
+        && let Some(mut error) = path_error(supersedes)
+    {
+        error.field = "supersedes_path";
+        errors.push(error);
     }
 
     let title_chars = input.title.chars().count();

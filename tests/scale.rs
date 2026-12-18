@@ -66,7 +66,7 @@ fn make_body(i: usize, count: usize, adversarial: bool) -> String {
         body.push_str(VOCAB[i.wrapping_mul(31).wrapping_add(k * 17) % VOCAB.len()]);
     }
     body.push_str(&format!(" note-{i}"));
-    if i % rare_stride == 0 {
+    if i.is_multiple_of(rare_stride) {
         body.push_str(" raretoken");
     }
     body
@@ -134,10 +134,11 @@ fn build_corpus(count: usize, adversarial: bool) -> Corpus {
     for i in 0..count {
         let mut input = input_for(i, count, adversarial);
         // A little churn: every 50th node supersedes the previous one.
-        if !adversarial && i % 50 == 49 {
-            if let Some(previous) = &previous {
-                input = input.with_supersedes(previous.clone());
-            }
+        if !adversarial
+            && i % 50 == 49
+            && let Some(previous) = &previous
+        {
+            input = input.with_supersedes(previous.clone());
         }
         let path = input.path.clone();
         store.write(input, NOW + i as i64).unwrap();

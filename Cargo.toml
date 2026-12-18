@@ -2,7 +2,7 @@
 name = "mementofs"
 version = "0.10.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.90"
 description = "Local-only in-memory semantic graph filesystem for AI coding agents, exposed over MCP."
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/Sockney89/mementofs"
@@ -38,7 +38,7 @@ tempfile = "3.27.0"
 
 [features]
 ollama = ["dep:ureq"]
-# Local ONNX embeddings. Requires Rust 1.88+ (ort), though the default build stays at 1.85.
+# Local ONNX embeddings. Requires Rust 1.88+ (ort); the project MSRV is 1.90.
 local-embed = ["dep:fastembed"]
 
 [[bench]]

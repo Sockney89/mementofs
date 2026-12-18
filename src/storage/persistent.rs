@@ -476,12 +476,13 @@ impl PersistentStore {
     /// operation fails until the daemon restarts.
     pub fn write(&mut self, input: WriteInput, now: i64) -> Result<WriteReceipt, PersistentError> {
         self.ensure_healthy()?;
-        if let Some(max) = self.config.max_nodes {
-            if self.store.node(&input.path).is_none() && self.store.len() as u64 >= max {
-                return Err(PersistentError::LimitExceeded(format!(
-                    "maximum node count ({max}) reached"
-                )));
-            }
+        if let Some(max) = self.config.max_nodes
+            && self.store.node(&input.path).is_none()
+            && self.store.len() as u64 >= max
+        {
+            return Err(PersistentError::LimitExceeded(format!(
+                "maximum node count ({max}) reached"
+            )));
         }
         self.enforce_wal_budget(now)?;
 
@@ -530,10 +531,10 @@ impl PersistentStore {
 
         self.append(WalFrame::new(records))?;
         self.mark_index_dirty(receipt.node_id);
-        if let Some(old_path) = &receipt.superseded {
-            if let Some(old_id) = self.store.node(old_path).map(|node| node.id) {
-                self.mark_index_dirty(old_id);
-            }
+        if let Some(old_path) = &receipt.superseded
+            && let Some(old_id) = self.store.node(old_path).map(|node| node.id)
+        {
+            self.mark_index_dirty(old_id);
         }
         if self.config.auto_compact {
             self.maybe_compact(now)?;
@@ -560,15 +561,15 @@ impl PersistentStore {
         self.ensure_healthy()?;
         let outcomes = self.store.read_scoped(paths, now, scope);
         for outcome in &outcomes {
-            if let ReadOutcome::Found { node_id, .. } = outcome {
-                if let Some(node) = self.store.node_by_id(*node_id) {
-                    self.pending_touches.push((
-                        *node_id,
-                        node.access_count,
-                        node.last_accessed_at,
-                        node.expires_at,
-                    ));
-                }
+            if let ReadOutcome::Found { node_id, .. } = outcome
+                && let Some(node) = self.store.node_by_id(*node_id)
+            {
+                self.pending_touches.push((
+                    *node_id,
+                    node.access_count,
+                    node.last_accessed_at,
+                    node.expires_at,
+                ));
             }
         }
         if self.pending_touches.len() >= self.config.touch_batch_size {
