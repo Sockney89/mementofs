@@ -322,6 +322,85 @@ fn reindex_reports_a_missing_embedder_backend() {
 }
 
 #[test]
+fn read_only_cli_rejects_writes_but_allows_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let _guard = DaemonGuard::new(dir.path());
+    let data_dir = dir.path().to_str().unwrap();
+
+    let write = cli(&[
+        "--data-dir",
+        data_dir,
+        "--read-only",
+        "call",
+        "memento_write",
+        r#"{"path":"/projects/demo/a","title":"Read only","summary":"A sufficiently long one-line summary.","body":"body","tags":["demo","policy"],"ttl_tier":"sprint"}"#,
+    ]);
+    assert!(!write.status.success());
+    assert!(String::from_utf8_lossy(&write.stdout).contains("ERR_READ_ONLY"));
+
+    let overview = cli_ok(&[
+        "--data-dir",
+        data_dir,
+        "--read-only",
+        "call",
+        "memento_overview",
+        "{}",
+    ]);
+    assert!(!overview.stdout.is_empty());
+}
+
+#[test]
+fn unused_lists_never_read_memories_and_compact_previews_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let _guard = DaemonGuard::new(dir.path());
+    for path in ["/projects/demo/never", "/projects/demo/read"] {
+        call_json(
+            dir.path(),
+            "memento_write",
+            &format!(
+                r#"{{"path":"{path}","title":"Unused note","summary":"A sufficiently long one-line summary.","body":"body","tags":["demo","unused"],"ttl_tier":"sprint"}}"#
+            ),
+        );
+    }
+    call_text(
+        dir.path(),
+        "memento_read",
+        r#"{"paths":["/projects/demo/read"]}"#,
+    );
+    std::thread::sleep(std::time::Duration::from_millis(1_100));
+    stop_and_wait(dir.path());
+
+    let output = cli_ok(&[
+        "--data-dir",
+        dir.path().to_str().unwrap(),
+        "unused",
+        "--older-than",
+        "0",
+        "--json",
+    ]);
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let paths: Vec<&str> = report["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|node| node["path"].as_str().unwrap())
+        .collect();
+    assert!(paths.contains(&"/projects/demo/never"), "{report}");
+    assert!(!paths.contains(&"/projects/demo/read"), "{report}");
+
+    let output = cli_ok(&[
+        "--data-dir",
+        dir.path().to_str().unwrap(),
+        "compact",
+        "--purge-unread-older-than",
+        "0",
+        "--dry-run",
+    ]);
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(report["unread_purged"].as_u64().unwrap() >= 1, "{report}");
+}
+
+#[test]
 fn version_matches_the_package() {
     let output = cli_ok(&["--version"]);
     let text = String::from_utf8_lossy(&output.stdout);

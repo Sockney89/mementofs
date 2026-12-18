@@ -284,6 +284,41 @@ fn supersede_through_mcp_hides_old_and_honors_include_superseded() {
     assert!(McpClient::text(&read).contains("**SUPERSEDED** by `/projects/demo/design/new`"));
 }
 
+fn policy_note(path: &str) -> Value {
+    json!({
+        "path": path,
+        "title": "Policy note",
+        "summary": "A sufficiently long one-line summary.",
+        "body": "body",
+        "tags": ["policy", "demo"],
+        "ttl_tier": "sprint"
+    })
+}
+
+#[test]
+fn read_only_and_write_budget_sessions() {
+    let dir = tempfile::tempdir().unwrap();
+    let _guard = DaemonGuard::new(dir.path());
+
+    let mut read_only = McpClient::spawn_with(dir.path(), false, &["--read-only"]);
+    read_only.initialize();
+    let denied = read_only.call("memento_write", policy_note("/projects/policy/a"));
+    assert_eq!(denied["result"]["isError"], true);
+    assert!(McpClient::text(&denied).contains("ERR_READ_ONLY"));
+    let overview = read_only.call("memento_overview", json!({}));
+    assert!(overview["result"]["isError"].is_null(), "{overview}");
+
+    let mut budgeted = McpClient::spawn_with(dir.path(), false, &["--max-writes", "1"]);
+    budgeted.initialize();
+    let first = budgeted.call("memento_write", policy_note("/projects/policy/b"));
+    assert!(first["result"]["isError"].is_null(), "{first}");
+    let second = budgeted.call("memento_write", policy_note("/projects/policy/c"));
+    assert_eq!(second["result"]["isError"], true);
+    assert!(McpClient::text(&second).contains("ERR_WRITE_BUDGET_EXHAUSTED"));
+    let reads = budgeted.call("memento_overview", json!({}));
+    assert!(reads["result"]["isError"].is_null(), "{reads}");
+}
+
 fn modern_meta() -> Value {
     json!({
         "io.modelcontextprotocol/protocolVersion": "2026-07-28",

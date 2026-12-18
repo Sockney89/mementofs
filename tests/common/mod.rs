@@ -177,11 +177,16 @@ pub struct McpClient {
 
 impl McpClient {
     pub fn spawn(data_dir: &Path, standalone: bool) -> Self {
+        Self::spawn_with(data_dir, standalone, &[])
+    }
+
+    pub fn spawn_with(data_dir: &Path, standalone: bool, extra: &[&str]) -> Self {
         let mut command = Command::new(exe());
         command.arg("--data-dir").arg(data_dir).arg("mcp");
         if standalone {
             command.arg("--standalone");
         }
+        command.args(extra);
         command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
