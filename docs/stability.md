@@ -32,8 +32,8 @@ until 1.0, the `0.x` series may still change things listed here, with a changelo
 
 ## MSRV
 
-- Default build: Rust 1.85.
-- `local-embed`: Rust 1.88 (pulled in by `ort`).
+- Default build: Rust 1.90.
+- `local-embed`: Rust 1.88 (pulled in by `ort`; covered by the 1.90 minimum).
 - Future MSRV increases happen only in minor releases, with a changelog notice.
 
 ## Upgrades and downgrades

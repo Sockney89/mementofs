@@ -38,6 +38,8 @@ and the project adheres to [Semantic Versioning](https://semver.org/).
 - Documentation now states that pre-1.0 on-disk formats are migrated with
   `export`/`import`, not read directly; code still accepts exactly its own
   version and rejects others cleanly.
+- Declared MSRV is Rust 1.90, required by `roaring`/`fearless_simd`
+  (`local-embed` needs 1.88).
 
 ## [0.10.0] - 2026-12-18
 

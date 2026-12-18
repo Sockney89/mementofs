@@ -39,7 +39,7 @@ cargo install --path . --features local-embed   # ONNX; requires Rust 1.88+
 cargo install --path . --features ollama        # Ollama HTTP backend
 ```
 
-The default build supports Rust 1.85+. Only the `local-embed` feature needs 1.88+ (because of `ort`).
+The project requires Rust 1.90+. The `local-embed` feature needs 1.88+ (covered by that minimum).
 
 ## Quick start
 
