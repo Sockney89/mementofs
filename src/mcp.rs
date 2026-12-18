@@ -43,6 +43,68 @@ pub struct Session {
     pub initialized: bool,
     /// Optional containment prefix for this connection.
     pub scope: Option<Scope>,
+    /// Reject all mutating tools.
+    pub read_only: bool,
+    /// Optional remaining write allowance for this connection.
+    pub write_budget: Option<WriteBudget>,
+    /// Client name reported by the initialize handshake (legacy era).
+    pub client: Option<String>,
+}
+
+/// Successful mutating calls still allowed in a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WriteBudget {
+    pub limit: u32,
+    pub remaining: u32,
+}
+
+/// Initial policy for a new connection.
+#[derive(Debug, Clone, Default)]
+pub struct SessionPolicy {
+    pub scope: Option<Scope>,
+    pub read_only: bool,
+    pub max_writes: Option<u32>,
+}
+
+impl SessionPolicy {
+    pub fn into_session(self) -> Session {
+        let write_budget = self.max_writes.map(|limit| WriteBudget {
+            limit,
+            remaining: limit,
+        });
+        Session {
+            initialized: false,
+            scope: self.scope,
+            read_only: self.read_only,
+            write_budget,
+            client: None,
+        }
+    }
+}
+
+impl Session {
+    /// Apply a `mementofs/scope` policy message.
+    pub fn apply_policy(&mut self, params: &Value) -> Result<(), crate::scope::ScopeError> {
+        self.scope = match params.get("scope").and_then(Value::as_str) {
+            Some(value) => Some(Scope::parse(value)?),
+            None => None,
+        };
+        self.read_only = params
+            .get("read_only")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        self.write_budget = params
+            .get("max_writes")
+            .and_then(Value::as_u64)
+            .map(|limit| {
+                let limit = limit.min(u32::MAX as u64) as u32;
+                WriteBudget {
+                    limit,
+                    remaining: limit,
+                }
+            });
+        Ok(())
+    }
 }
 
 /// Handle one JSON-RPC message. Returns the reply, or `None` for notifications.
@@ -86,9 +148,7 @@ pub fn handle_message(
                     "cacheScope": CACHE_SCOPE
                 })),
             ),
-            "tools/call" => {
-                call_tool_message(store, id, &params, now, true, session.scope.as_ref())
-            }
+            "tools/call" => call_tool_message(store, id, &params, now, true, session),
             _ => error_reply(id, -32601, "Method not found"),
         });
     }
@@ -97,6 +157,11 @@ pub fn handle_message(
     match method {
         "initialize" => {
             session.initialized = true;
+            session.client = params
+                .get("clientInfo")
+                .and_then(|info| info.get("name"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
             Some(reply(id, initialize_result(&params)))
         }
         "ping" => Some(reply(id, json!({}))),
@@ -110,14 +175,7 @@ pub fn handle_message(
             if !session.initialized {
                 return Some(error_reply(id, -32002, "Server not initialized"));
             }
-            Some(call_tool_message(
-                store,
-                id,
-                &params,
-                now,
-                false,
-                session.scope.as_ref(),
-            ))
+            Some(call_tool_message(store, id, &params, now, false, session))
         }
         _ => Some(error_reply(id, -32601, "Method not found")),
     }
@@ -186,7 +244,7 @@ fn call_tool_message(
     params: &Value,
     now: i64,
     modern: bool,
-    scope: Option<&Scope>,
+    session: &mut Session,
 ) -> Value {
     let Some(name) = params.get("name").and_then(Value::as_str) else {
         return error_reply(id, -32602, "Invalid params: missing tool name");
@@ -198,7 +256,7 @@ fn call_tool_message(
 
     let finish = |result: Value| if modern { complete(result) } else { result };
 
-    match call_tool(store, name, &arguments, now, scope) {
+    match call_tool(store, name, &arguments, now, session) {
         Ok(text) => reply(
             id,
             finish(json!({ "content": [{ "type": "text", "text": text }] })),
@@ -226,9 +284,37 @@ fn call_tool(
     name: &str,
     arguments: &Value,
     now: i64,
-    scope: Option<&Scope>,
+    session: &mut Session,
 ) -> Result<String, ToolFailure> {
-    match name {
+    let scope = session.scope.clone();
+    let scope = scope.as_ref();
+    let mutating = matches!(name, "memento_write" | "memento_link" | "memento_forget");
+    if mutating {
+        if session.read_only {
+            return Err(ToolFailure::Tool(
+                json!({
+                    "code": "ERR_READ_ONLY",
+                    "message": "this session is read-only"
+                })
+                .to_string(),
+            ));
+        }
+        if let Some(budget) = &session.write_budget {
+            if budget.remaining == 0 {
+                return Err(ToolFailure::Tool(
+                    json!({
+                        "code": "ERR_WRITE_BUDGET_EXHAUSTED",
+                        "message": "the session write budget is exhausted",
+                        "limit": budget.limit,
+                        "remaining": 0
+                    })
+                    .to_string(),
+                ));
+            }
+        }
+    }
+
+    let result = match name {
         "memento_overview" => {
             #[derive(Deserialize, Default)]
             #[serde(default, deny_unknown_fields)]
@@ -389,7 +475,14 @@ fn call_tool(
             Ok(json!({ "forgotten": args.path, "reason": args.reason }).to_string())
         }
         other => Err(ToolFailure::Params(format!("unknown tool `{other}`"))),
+    };
+
+    if mutating && result.is_ok() {
+        if let Some(budget) = &mut session.write_budget {
+            budget.remaining = budget.remaining.saturating_sub(1);
+        }
     }
+    result
 }
 
 fn out_of_scope(scope: &Scope, paths: &[&str]) -> ToolFailure {
@@ -605,6 +698,7 @@ mod tests {
         Session {
             initialized: true,
             scope: Some(crate::scope::Scope::parse(prefix).unwrap()),
+            ..Session::default()
         }
     }
 
@@ -624,7 +718,7 @@ mod tests {
         let (store, _dir) = test_store();
         let mut unscoped = Session {
             initialized: true,
-            scope: None,
+            ..Session::default()
         };
         call(
             &mut unscoped,
@@ -969,6 +1063,74 @@ mod tests {
         let legacy =
             handle_message(&mut session, &store, request(3, "tools/list", json!({})), 0).unwrap();
         assert!(legacy["result"].get("resultType").is_none());
+    }
+
+    #[test]
+    fn read_only_sessions_cannot_mutate() {
+        let (store, _dir) = test_store();
+        let mut session = Session {
+            initialized: true,
+            read_only: true,
+            ..Session::default()
+        };
+
+        let denied = call(
+            &mut session,
+            &store,
+            "memento_write",
+            note("/projects/demo/a"),
+        );
+        assert_eq!(denied["result"]["isError"], true);
+        assert!(
+            denied["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("ERR_READ_ONLY")
+        );
+
+        let allowed = call(&mut session, &store, "memento_overview", json!({}));
+        assert!(allowed["result"]["isError"].is_null(), "{allowed}");
+    }
+
+    #[test]
+    fn write_budget_counts_only_successful_mutations() {
+        let (store, _dir) = test_store();
+        let mut session = Session {
+            initialized: true,
+            write_budget: Some(WriteBudget {
+                limit: 1,
+                remaining: 1,
+            }),
+            ..Session::default()
+        };
+
+        // A failed write does not consume the budget.
+        let failed = call(&mut session, &store, "memento_write", note("bad"));
+        assert_eq!(failed["result"]["isError"], true);
+        assert_eq!(session.write_budget.unwrap().remaining, 1);
+
+        let first = call(
+            &mut session,
+            &store,
+            "memento_write",
+            note("/projects/demo/a"),
+        );
+        assert!(first["result"]["isError"].is_null(), "{first}");
+        assert_eq!(session.write_budget.unwrap().remaining, 0);
+
+        let second = call(
+            &mut session,
+            &store,
+            "memento_write",
+            note("/projects/demo/b"),
+        );
+        assert_eq!(second["result"]["isError"], true);
+        assert!(
+            second["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("ERR_WRITE_BUDGET_EXHAUSTED")
+        );
     }
 
     #[test]

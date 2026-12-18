@@ -63,7 +63,14 @@ pub(crate) fn init_audit(path: &Path) -> std::io::Result<()> {
 /// Append one tool-call audit entry.
 ///
 /// Only path-like fields are recorded -- never bodies, summaries or secrets.
-pub(crate) fn audit_tool_call(scope: Option<&str>, tool: &str, paths: &[String], outcome: &str) {
+pub(crate) fn audit_tool_call(
+    scope: Option<&str>,
+    tool: &str,
+    paths: &[String],
+    outcome: &str,
+    client: Option<&str>,
+    client_session: Option<&str>,
+) {
     let Some(sink) = AUDIT.get() else {
         return;
     };
@@ -73,6 +80,8 @@ pub(crate) fn audit_tool_call(scope: Option<&str>, tool: &str, paths: &[String],
         "tool": tool,
         "paths": paths,
         "outcome": outcome,
+        "client": client,
+        "client_session": client_session,
     });
     let mut file = sink.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let _ = writeln!(file, "{entry}");

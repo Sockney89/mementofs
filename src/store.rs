@@ -12,7 +12,7 @@ use smallvec::SmallVec;
 
 use crate::contract::{ContractError, WriteInput, extract_wikilinks, validate};
 use crate::index::registry::{Overview, RegistryIndex};
-use crate::model::{EdgeRelation, MemoryNode, NodeId, SECS_PER_DAY};
+use crate::model::{EdgeRelation, MemoryNode, NodeId, SECS_PER_DAY, TtlTier};
 use crate::scope::Scope;
 
 /// Where an edge came from, so a body rewrite only removes wikilink edges.
@@ -139,6 +139,19 @@ pub struct StoreStats {
     pub edges: usize,
     /// Unresolved target paths under the prefix.
     pub pending_links: usize,
+}
+
+/// Never-read memory header for `mementofs unused`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct UnusedNode {
+    pub node_id: NodeId,
+    pub path: String,
+    pub title: String,
+    pub ttl_tier: TtlTier,
+    pub created_at: i64,
+    pub last_accessed_at: i64,
+    pub access_count: u32,
+    pub effective_importance: f32,
 }
 
 /// A structural inconsistency found by [`MemoryStore::integrity_issues`].
@@ -922,6 +935,54 @@ impl MemoryStore {
         stats
     }
 
+    /// Never-read, non-expired, non-superseded nodes older than `older_than_days`.
+    pub fn unused_nodes(
+        &self,
+        prefix: Option<&str>,
+        older_than_days: i64,
+        now: i64,
+    ) -> Vec<UnusedNode> {
+        let cutoff = now.saturating_sub(older_than_days.saturating_mul(SECS_PER_DAY));
+        let mut nodes: Vec<UnusedNode> = self
+            .nodes_in_prefix(prefix.unwrap_or("/"))
+            .filter(|node| {
+                node.access_count == 0
+                    && node.created_at < cutoff
+                    && !node.is_expired(now)
+                    && !node.is_superseded()
+            })
+            .map(|node| UnusedNode {
+                node_id: node.id,
+                path: node.path.clone(),
+                title: node.title.clone(),
+                ttl_tier: node.ttl_tier,
+                created_at: node.created_at,
+                last_accessed_at: node.last_accessed_at,
+                access_count: node.access_count,
+                effective_importance: node.effective_importance(now),
+            })
+            .collect();
+        nodes.sort_by(|a, b| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then_with(|| a.path.cmp(&b.path))
+        });
+        nodes
+    }
+
+    /// Remove never-read nodes older than `older_than_days`.
+    pub fn purge_unread_older_than(&mut self, older_than_days: i64, now: i64) -> usize {
+        let ids: Vec<NodeId> = self
+            .unused_nodes(None, older_than_days, now)
+            .into_iter()
+            .map(|node| node.node_id)
+            .collect();
+        for id in &ids {
+            self.remove_node_by_id(*id);
+        }
+        ids.len()
+    }
+
     /// Check the graph's internal invariants (used by `mementofs doctor`).
     pub fn integrity_issues(&self) -> Vec<IntegrityIssue> {
         let mut issues = Vec::new();
@@ -1340,11 +1401,13 @@ impl MemoryStore {
         }
 
         out.push_str(&format!(
-            "# [ {} | imp: {:.2} | ttl: {} | updated: {} ]\n",
+            "# [ {} | imp: {:.2} | ttl: {} | updated: {} | created: {} | reads: {} ]\n",
             node.ttl_tier.as_str(),
             node.effective_importance(now),
             format_ttl(node.expires_at, now),
-            format_age(now - node.updated_at)
+            format_age(now - node.updated_at),
+            format_age(now - node.created_at),
+            node.access_count
         ));
         out.push_str(&format!("Path: {}\n", node.path));
         out.push_str(&format!("Title: {}\n", node.title));
@@ -1977,6 +2040,37 @@ mod tests {
 
         assert_eq!(store.stats(Some("/projects/b"), later).total_nodes, 0);
         assert_eq!(store.stats(None, later).total_nodes, 4);
+    }
+
+    #[test]
+    fn unused_nodes_exclude_read_superseded_and_expired() {
+        let mut store = MemoryStore::new();
+        write(&mut store, "/projects/demo/never");
+        write(&mut store, "/projects/demo/read");
+        write(&mut store, "/projects/demo/old");
+        store
+            .write(
+                input("/projects/demo/new").with_supersedes("/projects/demo/old"),
+                NOW + 1,
+            )
+            .unwrap();
+
+        let read_path = "/projects/demo/read".to_string();
+        store.read(std::slice::from_ref(&read_path), NOW + 2);
+
+        let later = NOW + 31 * crate::model::SECS_PER_DAY;
+        let unused = store.unused_nodes(Some("/projects/demo"), 30, later);
+        let paths: Vec<&str> = unused.iter().map(|node| node.path.as_str()).collect();
+        assert!(paths.contains(&"/projects/demo/never"));
+        assert!(!paths.contains(&"/projects/demo/read"));
+        assert!(!paths.contains(&"/projects/demo/old"));
+        // The new superseder is also never-read, so it is listed.
+        assert!(paths.contains(&"/projects/demo/new"));
+
+        let expected = unused.len();
+        assert_eq!(store.purge_unread_older_than(30, later), expected);
+        assert!(store.node("/projects/demo/never").is_none());
+        assert!(store.node("/projects/demo/read").is_some());
     }
 
     #[test]

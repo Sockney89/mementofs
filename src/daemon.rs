@@ -19,7 +19,7 @@ use tokio::sync::Notify;
 use crate::index::vector::Embedder;
 use crate::ipc::{self, Endpoint, IpcListener, IpcStream};
 use crate::logging;
-use crate::mcp::{self, Session, SharedStore};
+use crate::mcp::{self, SessionPolicy, SharedStore};
 use crate::scope::Scope;
 use crate::storage::{PersistentStore, SNAPSHOT_FILE, StorageConfig};
 
@@ -332,7 +332,14 @@ async fn handle_connection(
     shutdown: Arc<Notify>,
 ) -> io::Result<()> {
     let (reader, writer) = tokio::io::split(stream);
-    serve_session(reader, writer, shared, Some(shutdown), None).await
+    serve_session(
+        reader,
+        writer,
+        shared,
+        Some(shutdown),
+        SessionPolicy::default(),
+    )
+    .await
 }
 
 /// Serve one MCP session over a reader/writer pair.
@@ -343,7 +350,7 @@ pub async fn serve_session<R, W>(
     writer: W,
     shared: SharedStore,
     shutdown: Option<Arc<Notify>>,
-    initial_scope: Option<Scope>,
+    initial: SessionPolicy,
 ) -> io::Result<()>
 where
     R: AsyncRead + Unpin,
@@ -351,10 +358,7 @@ where
 {
     let mut reader = BufReader::new(reader);
     let mut writer = BufWriter::new(writer);
-    let mut session = Session {
-        initialized: false,
-        scope: initial_scope,
-    };
+    let mut session = initial.into_session();
 
     while let Some(line) = ipc::read_message(&mut reader).await? {
         let message: Value = match serde_json::from_str(&line) {
@@ -373,19 +377,10 @@ where
         if let Some(method) = message.get("method").and_then(Value::as_str) {
             match method {
                 "mementofs/scope" => {
-                    let requested = message
-                        .get("params")
-                        .and_then(|params| params.get("scope"))
-                        .and_then(Value::as_str);
-                    match requested {
-                        Some(value) => {
-                            let scope = Scope::parse(value).map_err(|error| {
-                                io::Error::new(io::ErrorKind::InvalidInput, error.to_string())
-                            })?;
-                            session.scope = Some(scope);
-                        }
-                        None => session.scope = None,
-                    }
+                    let params = message.get("params").cloned().unwrap_or_else(|| json!({}));
+                    session.apply_policy(&params).map_err(|error| {
+                        io::Error::new(io::ErrorKind::InvalidInput, error.to_string())
+                    })?;
                     continue;
                 }
                 "mementofs/shutdown" => {
@@ -434,7 +429,7 @@ where
         let audit = audit_target(&message);
         if let Some(reply) = mcp::handle_message(&mut session, &shared, message, crate::unix_now())
         {
-            if let Some((tool, paths)) = &audit {
+            if let Some(audit) = &audit {
                 let outcome = if reply.get("error").is_some() {
                     "protocol_error"
                 } else if reply["result"]["isError"].as_bool() == Some(true) {
@@ -444,9 +439,11 @@ where
                 };
                 logging::audit_tool_call(
                     session.scope.as_ref().map(Scope::as_str),
-                    tool,
-                    paths,
+                    &audit.tool,
+                    &audit.paths,
                     outcome,
+                    audit.client.as_deref().or(session.client.as_deref()),
+                    audit.client_session.as_deref(),
                 );
             }
             ipc::write_message(&mut writer, &reply.to_string()).await?;
@@ -469,7 +466,14 @@ where
     Ok(())
 }
 
-fn audit_target(message: &Value) -> Option<(String, Vec<String>)> {
+struct AuditTarget {
+    tool: String,
+    paths: Vec<String>,
+    client: Option<String>,
+    client_session: Option<String>,
+}
+
+fn audit_target(message: &Value) -> Option<AuditTarget> {
     if message.get("method").and_then(Value::as_str) != Some("tools/call") {
         return None;
     }
@@ -480,7 +484,22 @@ fn audit_target(message: &Value) -> Option<(String, Vec<String>)> {
         .cloned()
         .unwrap_or_else(|| json!({}));
     let paths = audit_paths(&tool, &arguments);
-    Some((tool, paths))
+    let meta = params.get("_meta");
+    let client = meta
+        .and_then(|meta| meta.get("io.modelcontextprotocol/clientInfo"))
+        .and_then(|info| info.get("name"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let client_session = meta
+        .and_then(|meta| meta.get("ai.opencode/sessionID"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    Some(AuditTarget {
+        tool,
+        paths,
+        client,
+        client_session,
+    })
 }
 
 /// Path-like fields only: bodies, summaries and tags never reach the audit log.
@@ -585,6 +604,28 @@ mod tests {
         assert_eq!(read_discovery(dir.path()), Some(discovery.clone()));
         remove_discovery(dir.path());
         assert!(read_discovery(dir.path()).is_none());
+    }
+
+    #[test]
+    fn audit_target_extracts_client_and_session() {
+        let message = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "memento_read",
+                "arguments": { "paths": ["/projects/demo/a"] },
+                "_meta": {
+                    "io.modelcontextprotocol/clientInfo": { "name": "OpenCode", "version": "2" },
+                    "ai.opencode/sessionID": "ses_123"
+                }
+            }
+        });
+        let target = audit_target(&message).unwrap();
+        assert_eq!(target.tool, "memento_read");
+        assert_eq!(target.paths, vec!["/projects/demo/a"]);
+        assert_eq!(target.client.as_deref(), Some("OpenCode"));
+        assert_eq!(target.client_session.as_deref(), Some("ses_123"));
     }
 
     #[tokio::test]

@@ -27,7 +27,7 @@ use crate::daemon::{self, DataDirLock};
 use crate::index::duplicates::{DuplicateOptions, find_duplicates};
 use crate::index::vector::Embedder;
 use crate::ipc::{self, Endpoint, IpcStream};
-use crate::model::{EdgeRelation, MemoryNode, TtlTier};
+use crate::model::{EdgeRelation, MemoryNode, SECS_PER_DAY, TtlTier};
 use crate::scope::Scope;
 use crate::storage::{PersistentStore, StorageConfig};
 use crate::{archive, logging, maintenance, service};
@@ -44,6 +44,12 @@ pub struct Cli {
     /// Contain this session to a virtual path prefix.
     #[arg(long, global = true, env = "MEMENTOFS_SCOPE", value_name = "PATH", value_parser = parse_scope)]
     scope: Option<Scope>,
+    /// Reject all mutating tools in this session.
+    #[arg(long, global = true, env = "MEMENTOFS_READ_ONLY")]
+    read_only: bool,
+    /// Allow at most N successful mutating calls in this session.
+    #[arg(long, global = true, env = "MEMENTOFS_MAX_WRITES", value_name = "N")]
+    max_writes: Option<u32>,
     #[command(subcommand)]
     command: Command,
 }
@@ -254,6 +260,21 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// List never-read memories older than N days (daemon must be stopped).
+    Unused {
+        /// Restrict to a virtual path namespace.
+        #[arg(long, value_name = "PATH", value_parser = parse_scope)]
+        prefix: Option<Scope>,
+        /// Minimum age in days.
+        #[arg(long, default_value_t = 30)]
+        older_than: i64,
+        /// Maximum listed memories.
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        /// Machine-readable output.
+        #[arg(long)]
+        json: bool,
+    },
     /// Summarize the containment audit log.
     Audit {
         /// Only entries whose scope falls under this prefix.
@@ -309,6 +330,9 @@ enum Command {
         /// Purge superseded nodes last updated more than DAYS ago.
         #[arg(long, value_name = "DAYS")]
         purge_superseded_older_than: Option<i64>,
+        /// Purge never-read nodes older than DAYS.
+        #[arg(long, value_name = "DAYS")]
+        purge_unread_older_than: Option<i64>,
         /// Show what would be purged without changing anything.
         #[arg(long)]
         dry_run: bool,
@@ -414,7 +438,11 @@ pub async fn run() -> Result<(), BoxError> {
 
     let cli = Cli::parse();
     let data_dir = resolve_data_dir(cli.data_dir)?;
-    let scope = cli.scope;
+    let session = SessionOptions {
+        scope: cli.scope,
+        read_only: cli.read_only,
+        max_writes: cli.max_writes,
+    };
 
     match cli.command {
         Command::Daemon {
@@ -433,9 +461,9 @@ pub async fn run() -> Result<(), BoxError> {
             embedder,
         } => {
             if standalone {
-                run_standalone(data_dir, scope, embedder.build()?).await?;
+                run_standalone(data_dir, &session, embedder.build()?).await?;
             } else {
-                run_bridge(data_dir, scope).await?;
+                run_bridge(data_dir, &session).await?;
             }
         }
         Command::Reindex { dry_run, embedder } => {
@@ -453,18 +481,12 @@ pub async fn run() -> Result<(), BoxError> {
                 arguments.as_deref(),
                 &arg,
                 pretty,
-                scope.as_ref(),
+                &session,
             )
             .await?;
         }
         Command::Overview { prefix, json } => {
-            run_overview(
-                &data_dir,
-                prefix.as_deref(),
-                output_mode(json),
-                scope.as_ref(),
-            )
-            .await?;
+            run_overview(&data_dir, prefix.as_deref(), output_mode(json), &session).await?;
         }
         Command::Search {
             query,
@@ -486,12 +508,12 @@ pub async fn run() -> Result<(), BoxError> {
                 include_superseded,
                 limit,
                 output_mode(json),
-                scope.as_ref(),
+                &session,
             )
             .await?;
         }
         Command::Read { paths, json } => {
-            run_read(&data_dir, paths, output_mode(json), scope.as_ref()).await?;
+            run_read(&data_dir, paths, output_mode(json), &session).await?;
         }
         Command::Write {
             path,
@@ -517,7 +539,7 @@ pub async fn run() -> Result<(), BoxError> {
                 links,
                 supersedes,
                 output_mode(json),
-                scope.as_ref(),
+                &session,
             )
             .await?;
         }
@@ -535,7 +557,7 @@ pub async fn run() -> Result<(), BoxError> {
                 relation,
                 remove,
                 output_mode(json),
-                scope.as_ref(),
+                &session,
             )
             .await?;
         }
@@ -545,7 +567,7 @@ pub async fn run() -> Result<(), BoxError> {
                 &path,
                 reason.as_deref(),
                 output_mode(json),
-                scope.as_ref(),
+                &session,
             )
             .await?;
         }
@@ -576,6 +598,18 @@ pub async fn run() -> Result<(), BoxError> {
             json,
         )?,
         Command::Consolidate { path, json } => run_consolidate(&data_dir, &path, json)?,
+        Command::Unused {
+            prefix,
+            older_than,
+            limit,
+            json,
+        } => run_unused(
+            &data_dir,
+            prefix.as_ref().map(Scope::as_str),
+            older_than,
+            limit,
+            json,
+        )?,
         Command::Audit {
             prefix,
             limit,
@@ -592,11 +626,13 @@ pub async fn run() -> Result<(), BoxError> {
         Command::Compact {
             purge_expired,
             purge_superseded_older_than,
+            purge_unread_older_than,
             dry_run,
         } => run_compact(
             &data_dir,
             purge_expired,
             purge_superseded_older_than,
+            purge_unread_older_than,
             dry_run,
         )?,
     }
@@ -645,7 +681,7 @@ fn resolve_data_dir(flag: Option<PathBuf>) -> io::Result<PathBuf> {
 
 async fn run_standalone(
     data_dir: PathBuf,
-    scope: Option<Scope>,
+    session: &SessionOptions,
     embedder: Option<Box<dyn Embedder>>,
 ) -> io::Result<()> {
     daemon::ensure_data_dir(&data_dir)?;
@@ -667,7 +703,7 @@ async fn run_standalone(
         tokio::io::stdout(),
         shared.clone(),
         None,
-        scope,
+        session.policy(),
     )
     .await;
     {
@@ -679,18 +715,13 @@ async fn run_standalone(
     result
 }
 
-async fn run_bridge(data_dir: PathBuf, scope: Option<Scope>) -> io::Result<()> {
+async fn run_bridge(data_dir: PathBuf, session: &SessionOptions) -> io::Result<()> {
     daemon::ensure_data_dir(&data_dir)?;
     let endpoint = Endpoint::for_data_dir(&data_dir);
     let stream = ensure_daemon(&endpoint, &data_dir).await?;
     let (reader, mut writer) = tokio::io::split(stream);
 
-    if let Some(scope) = &scope {
-        let notification = json!({
-            "jsonrpc": "2.0",
-            "method": "mementofs/scope",
-            "params": { "scope": scope.as_str() }
-        });
+    if let Some(notification) = session.notification() {
         ipc::write_message(&mut writer, &notification.to_string()).await?;
     }
 
@@ -774,6 +805,39 @@ enum OutputMode {
     Json,
 }
 
+#[derive(Debug, Clone, Default)]
+struct SessionOptions {
+    scope: Option<Scope>,
+    read_only: bool,
+    max_writes: Option<u32>,
+}
+
+impl SessionOptions {
+    fn policy(&self) -> crate::mcp::SessionPolicy {
+        crate::mcp::SessionPolicy {
+            scope: self.scope.clone(),
+            read_only: self.read_only,
+            max_writes: self.max_writes,
+        }
+    }
+
+    /// Internal no-reply policy message sent to the daemon.
+    fn notification(&self) -> Option<Value> {
+        if self.scope.is_none() && !self.read_only && self.max_writes.is_none() {
+            return None;
+        }
+        Some(json!({
+            "jsonrpc": "2.0",
+            "method": "mementofs/scope",
+            "params": {
+                "scope": self.scope.as_ref().map(Scope::as_str),
+                "read_only": self.read_only,
+                "max_writes": self.max_writes,
+            }
+        }))
+    }
+}
+
 fn output_mode(json: bool) -> OutputMode {
     if json {
         OutputMode::Json
@@ -788,7 +852,7 @@ async fn run_call(
     arguments: Option<&str>,
     overrides: &[String],
     pretty: bool,
-    scope: Option<&Scope>,
+    session: &SessionOptions,
 ) -> Result<(), BoxError> {
     let arguments = build_arguments(arguments, overrides)?;
     run_tool(
@@ -796,7 +860,7 @@ async fn run_call(
         tool,
         arguments,
         OutputMode::Text { pretty },
-        scope,
+        session,
     )
     .await
 }
@@ -806,7 +870,7 @@ async fn run_tool(
     tool: &str,
     arguments: Value,
     mode: OutputMode,
-    scope: Option<&Scope>,
+    session: &SessionOptions,
 ) -> Result<(), BoxError> {
     daemon::ensure_data_dir(data_dir)?;
     let endpoint = Endpoint::for_data_dir(data_dir);
@@ -814,12 +878,7 @@ async fn run_tool(
     let (reader, mut writer) = tokio::io::split(stream);
     let mut reader = BufReader::new(reader);
 
-    if let Some(scope) = scope {
-        let notification = json!({
-            "jsonrpc": "2.0",
-            "method": "mementofs/scope",
-            "params": { "scope": scope.as_str() }
-        });
+    if let Some(notification) = session.notification() {
         ipc::write_message(&mut writer, &notification.to_string()).await?;
     }
 
@@ -876,13 +935,13 @@ async fn run_overview(
     data_dir: &Path,
     prefix: Option<&str>,
     mode: OutputMode,
-    scope: Option<&Scope>,
+    session: &SessionOptions,
 ) -> Result<(), BoxError> {
     let mut arguments = json!({});
     if let Some(prefix) = prefix {
         arguments["path_prefix"] = json!(prefix);
     }
-    run_tool(data_dir, "memento_overview", arguments, mode, scope).await
+    run_tool(data_dir, "memento_overview", arguments, mode, session).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -896,7 +955,7 @@ async fn run_search(
     include_superseded: bool,
     limit: Option<usize>,
     mode: OutputMode,
-    scope: Option<&Scope>,
+    session: &SessionOptions,
 ) -> Result<(), BoxError> {
     let mut arguments = json!({});
     if let Some(query) = query {
@@ -920,21 +979,21 @@ async fn run_search(
     if let Some(limit) = limit {
         arguments["limit"] = json!(limit);
     }
-    run_tool(data_dir, "memento_search", arguments, mode, scope).await
+    run_tool(data_dir, "memento_search", arguments, mode, session).await
 }
 
 async fn run_read(
     data_dir: &Path,
     paths: Vec<String>,
     mode: OutputMode,
-    scope: Option<&Scope>,
+    session: &SessionOptions,
 ) -> Result<(), BoxError> {
     run_tool(
         data_dir,
         "memento_read",
         json!({ "paths": paths }),
         mode,
-        scope,
+        session,
     )
     .await
 }
@@ -952,7 +1011,7 @@ async fn run_write(
     links: Vec<String>,
     supersedes: Option<String>,
     mode: OutputMode,
-    scope: Option<&Scope>,
+    session: &SessionOptions,
 ) -> Result<(), BoxError> {
     let mut arguments = json!({
         "path": path,
@@ -985,7 +1044,7 @@ async fn run_write(
     if let Some(supersedes) = supersedes {
         arguments["supersedes_path"] = json!(supersedes);
     }
-    run_tool(data_dir, "memento_write", arguments, mode, scope).await
+    run_tool(data_dir, "memento_write", arguments, mode, session).await
 }
 
 async fn run_link(
@@ -995,7 +1054,7 @@ async fn run_link(
     relation: EdgeRelation,
     remove: bool,
     mode: OutputMode,
-    scope: Option<&Scope>,
+    session: &SessionOptions,
 ) -> Result<(), BoxError> {
     let arguments = json!({
         "source_path": source,
@@ -1003,7 +1062,7 @@ async fn run_link(
         "relation": relation,
         "remove": remove,
     });
-    run_tool(data_dir, "memento_link", arguments, mode, scope).await
+    run_tool(data_dir, "memento_link", arguments, mode, session).await
 }
 
 async fn run_forget(
@@ -1011,13 +1070,13 @@ async fn run_forget(
     path: &str,
     reason: Option<&str>,
     mode: OutputMode,
-    scope: Option<&Scope>,
+    session: &SessionOptions,
 ) -> Result<(), BoxError> {
     let mut arguments = json!({ "path": path });
     if let Some(reason) = reason {
         arguments["reason"] = json!(reason);
     }
-    run_tool(data_dir, "memento_forget", arguments, mode, scope).await
+    run_tool(data_dir, "memento_forget", arguments, mode, session).await
 }
 
 fn parse_scope(value: &str) -> Result<Scope, String> {
@@ -1307,6 +1366,47 @@ fn run_consolidate(data_dir: &Path, path: &str, as_json: bool) -> Result<(), Box
     Ok(())
 }
 
+fn run_unused(
+    data_dir: &Path,
+    prefix: Option<&str>,
+    older_than: i64,
+    limit: usize,
+    as_json: bool,
+) -> Result<(), BoxError> {
+    daemon::ensure_data_dir(data_dir)?;
+    let _lock = DataDirLock::acquire(data_dir)?;
+    let recovered = crate::storage::persistent::recover_in_memory(data_dir)?;
+    let now = crate::unix_now();
+    let mut nodes = recovered.store.unused_nodes(prefix, older_than, now);
+    let total = nodes.len();
+    nodes.truncate(limit);
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "older_than_days": older_than,
+                "total": total,
+                "nodes": nodes,
+            }))?
+        );
+        return Ok(());
+    }
+
+    println!("never-read memories older than {older_than}d: {total}");
+    for node in &nodes {
+        println!(
+            "  {}  ({}d old, imp {:.2}, {}) {}",
+            node.path,
+            (now - node.created_at) / SECS_PER_DAY,
+            node.effective_importance,
+            node.ttl_tier.as_str(),
+            node.title
+        );
+    }
+    Ok(())
+}
+
 fn highest_ttl_tier(members: &[&MemoryNode]) -> TtlTier {
     fn rank(tier: TtlTier) -> u8 {
         match tier {
@@ -1526,12 +1626,14 @@ fn run_compact(
     data_dir: &Path,
     purge_expired: bool,
     superseded_days: Option<i64>,
+    unread_days: Option<i64>,
     dry_run: bool,
 ) -> Result<(), BoxError> {
     let report = maintenance::compact(
         data_dir,
         purge_expired,
         superseded_days,
+        unread_days,
         dry_run,
         crate::unix_now(),
     )?;

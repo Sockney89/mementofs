@@ -55,14 +55,20 @@ pub struct SearchScore {
 /// Header-only search result: deliberately has no `body` field.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SearchHit {
+    pub node_id: NodeId,
     pub path: String,
     pub title: String,
     pub summary: String,
     pub tags: Vec<String>,
     pub ttl_tier: TtlTier,
     pub effective_importance: f32,
+    pub created_at: i64,
     pub updated_at: i64,
+    pub last_accessed_at: i64,
+    pub access_count: u32,
     pub ttl_remaining_secs: Option<i64>,
+    pub superseded_by: Option<NodeId>,
+    pub superseded_by_path: Option<String>,
     pub edge_count: usize,
     pub score: SearchScore,
 }
@@ -317,14 +323,23 @@ fn build_hit(
     total: f32,
 ) -> SearchHit {
     SearchHit {
+        node_id: node.id,
         path: node.path.clone(),
         title: node.title.clone(),
         summary: node.summary.clone(),
         tags: node.tags.clone(),
         ttl_tier: node.ttl_tier,
         effective_importance: importance,
+        created_at: node.created_at,
         updated_at: node.updated_at,
+        last_accessed_at: node.last_accessed_at,
+        access_count: node.access_count,
         ttl_remaining_secs: node.ttl_remaining(now),
+        superseded_by: node.superseded_by,
+        superseded_by_path: node
+            .superseded_by
+            .and_then(|id| store.node_by_id(id))
+            .map(|newer| newer.path.clone()),
         edge_count: store.edge_count(node.id),
         score: SearchScore {
             total,
@@ -712,13 +727,18 @@ mod tests {
         let json = serde_json::to_value(&hit).unwrap();
         assert!(json.get("body").is_none());
         for field in [
+            "node_id",
             "path",
             "title",
             "summary",
             "tags",
             "ttl_tier",
             "effective_importance",
+            "created_at",
             "updated_at",
+            "last_accessed_at",
+            "access_count",
+            "superseded_by",
             "edge_count",
             "score",
         ] {

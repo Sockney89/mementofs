@@ -76,6 +76,7 @@ pub(crate) struct AuditSummary {
     pub by_tool: BTreeMap<String, u64>,
     pub by_outcome: BTreeMap<String, u64>,
     pub by_scope: BTreeMap<String, u64>,
+    pub by_client: BTreeMap<String, u64>,
 }
 
 /// Result of `mementofs audit`.
@@ -101,6 +102,7 @@ pub(crate) struct CompactReport {
     pub nodes_after: usize,
     pub expired_purged: usize,
     pub superseded_purged: usize,
+    pub unread_purged: usize,
     pub snapshot_nodes_purged: usize,
     pub records_compacted: u64,
     pub wal_bytes_before: u64,
@@ -240,6 +242,7 @@ pub(crate) fn audit(
     let mut by_tool: BTreeMap<String, u64> = BTreeMap::new();
     let mut by_outcome: BTreeMap<String, u64> = BTreeMap::new();
     let mut by_scope: BTreeMap<String, u64> = BTreeMap::new();
+    let mut by_client: BTreeMap<String, u64> = BTreeMap::new();
     for entry in &entries {
         *by_tool
             .entry(entry["tool"].as_str().unwrap_or("unknown").to_string())
@@ -250,6 +253,9 @@ pub(crate) fn audit(
         *by_scope
             .entry(entry["scope"].as_str().unwrap_or("unscoped").to_string())
             .or_default() += 1;
+        *by_client
+            .entry(entry["client"].as_str().unwrap_or("unknown").to_string())
+            .or_default() += 1;
     }
 
     let start = entries.len().saturating_sub(limit);
@@ -259,6 +265,7 @@ pub(crate) fn audit(
             by_tool,
             by_outcome,
             by_scope,
+            by_client,
         },
         recent: entries[start..].to_vec(),
     })
@@ -323,6 +330,7 @@ pub(crate) fn compact(
     data_dir: &Path,
     purge_expired: bool,
     superseded_days: Option<i64>,
+    unread_days: Option<i64>,
     dry_run: bool,
     now: i64,
 ) -> Result<CompactReport, BoxError> {
@@ -341,6 +349,9 @@ pub(crate) fn compact(
     let superseded_purged = cutoff
         .map(|cutoff| store.purge_superseded_nodes(cutoff))
         .unwrap_or(0);
+    let unread_purged = unread_days
+        .map(|days| store.purge_unread_nodes(days, now))
+        .unwrap_or(0);
     let wal_bytes_before = store.wal_bytes();
 
     let snapshot = if dry_run {
@@ -354,6 +365,7 @@ pub(crate) fn compact(
         nodes_after: store.store().len(),
         expired_purged,
         superseded_purged,
+        unread_purged,
         snapshot_nodes_purged: snapshot
             .as_ref()
             .map(|report| report.nodes_purged)
@@ -414,7 +426,7 @@ mod tests {
     fn audit_summarizes_and_filters_entries() {
         let dir = tempfile::tempdir().unwrap();
         let lines = [
-            r#"{"ts":1,"scope":"/projects/a","tool":"memento_search","paths":[],"outcome":"ok"}"#,
+            r#"{"ts":1,"scope":"/projects/a","tool":"memento_search","paths":[],"outcome":"ok","client":"OpenCode"}"#,
             r#"{"ts":2,"scope":"/projects/a/b","tool":"memento_write","paths":["/projects/a/b"],"outcome":"tool_error"}"#,
             r#"{"ts":3,"scope":null,"tool":"memento_overview","paths":[],"outcome":"ok"}"#,
             "not json",
@@ -425,6 +437,8 @@ mod tests {
         assert_eq!(report.summary.total, 3);
         assert_eq!(report.summary.by_tool["memento_search"], 1);
         assert_eq!(report.summary.by_outcome["tool_error"], 1);
+        assert_eq!(report.summary.by_client["OpenCode"], 1);
+        assert_eq!(report.summary.by_client["unknown"], 2);
         assert_eq!(report.recent.len(), 2);
 
         let scoped = audit(dir.path(), Some("/projects/a"), 10).unwrap();
@@ -440,7 +454,7 @@ mod tests {
         drop(store);
         let wal_before = fs::metadata(dir.path().join(WAL_FILE)).unwrap().len();
 
-        let report = compact(dir.path(), true, None, true, NOW + 1_000).unwrap();
+        let report = compact(dir.path(), true, None, None, true, NOW + 1_000).unwrap();
         assert!(report.dry_run);
         assert_eq!(report.nodes_before, 1);
         assert_eq!(report.nodes_after, 1, "a live node is not purged");
@@ -459,7 +473,7 @@ mod tests {
         drop(store);
 
         let later = NOW + TtlTier::Ephemeral.base_ttl_secs().unwrap() + 1;
-        let report = compact(dir.path(), true, None, false, later).unwrap();
+        let report = compact(dir.path(), true, None, None, false, later).unwrap();
         assert_eq!(report.expired_purged, 1);
         assert_eq!(report.nodes_after, 1);
 

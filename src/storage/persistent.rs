@@ -314,6 +314,11 @@ impl PersistentStore {
         self.store.purge_superseded_older_than(cutoff)
     }
 
+    /// Purge never-read nodes older than `days` (folded into the next snapshot).
+    pub fn purge_unread_nodes(&mut self, days: i64, now: i64) -> usize {
+        self.store.purge_unread_older_than(days, now)
+    }
+
     /// Replace the whole store from a validated archive and snapshot it.
     pub(crate) fn replace_state(
         &mut self,
