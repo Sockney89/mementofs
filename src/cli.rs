@@ -1850,4 +1850,55 @@ mod tests {
         assert!(build_arguments(Some("[1,2]"), &[]).is_err());
         assert!(build_arguments(Some("{not json}"), &[]).is_err());
     }
+
+    fn markdown_links(text: &str) -> Vec<&str> {
+        let mut links = Vec::new();
+        let mut rest = text;
+        while let Some(start) = rest.find("](") {
+            let after = &rest[start + 2..];
+            let Some(end) = after.find(')') else {
+                break;
+            };
+            links.push(after[..end].trim());
+            rest = &after[end + 1..];
+        }
+        links
+    }
+
+    #[test]
+    fn readme_covers_every_subcommand() {
+        let readme = include_str!("../README.md");
+        for subcommand in Cli::command().get_subcommands() {
+            let name = subcommand.get_name();
+            assert!(readme.contains(name), "README does not mention `{name}`");
+        }
+    }
+
+    #[test]
+    fn readme_and_changelog_track_the_release_version() {
+        let version = env!("CARGO_PKG_VERSION");
+        let readme = include_str!("../README.md");
+        assert!(
+            readme.contains(&format!("Latest release: v{version}")),
+            "README release callout is stale (expected v{version})"
+        );
+        let changelog = include_str!("../CHANGELOG.md");
+        assert!(
+            changelog.contains(&format!("## [{version}]")),
+            "CHANGELOG has no [{version}] section"
+        );
+    }
+
+    #[test]
+    fn readme_relative_links_exist() {
+        let readme = include_str!("../README.md");
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        for link in markdown_links(readme) {
+            if link.starts_with("http") || link.starts_with('#') || link.starts_with("mailto:") {
+                continue;
+            }
+            let target = link.split('#').next().unwrap_or(link);
+            assert!(root.join(target).exists(), "broken README link: {link}");
+        }
+    }
 }
