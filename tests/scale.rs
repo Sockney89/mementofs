@@ -284,8 +284,29 @@ fn run_size(count: usize, adversarial: bool, persist: bool) {
         drop(durable);
 
         let reopen_start = Instant::now();
-        let (_durable, _) = PersistentStore::open(config).unwrap();
+        let (reopened, _) = PersistentStore::open(config.clone()).unwrap();
         let reopen_ms = reopen_start.elapsed().as_secs_f64() * 1000.0;
+        let eager_search_start = Instant::now();
+        let _ = reopened.search(&SearchQuery::new("token"), NOW).unwrap();
+        let eager_search_ms = eager_search_start.elapsed().as_secs_f64() * 1000.0;
+        drop(reopened);
+
+        // Lazy-open path: measure open, then the warm-up build, then a search.
+        let mut lazy_config = config;
+        lazy_config.lazy_search = true;
+        lazy_config.lazy_search_threshold = 0;
+        let lazy_open_start = Instant::now();
+        let (mut lazy, _) = PersistentStore::open(lazy_config).unwrap();
+        let lazy_open_ms = lazy_open_start.elapsed().as_secs_f64() * 1000.0;
+        let job = lazy.prepare_index_build().expect("lazy index job");
+        let build_start = Instant::now();
+        let built = job.build().expect("index built");
+        let lazy_search_build_ms = build_start.elapsed().as_secs_f64() * 1000.0;
+        lazy.finish_index_build(job, Some(built));
+        let search_start = Instant::now();
+        let warm_hits = lazy.search(&SearchQuery::new("token"), NOW).unwrap();
+        let lazy_search_after_ms = search_start.elapsed().as_secs_f64() * 1000.0;
+        drop(lazy);
 
         record["persistence"] = json!({
             "durable_write_ms": durable_write_ms,
@@ -293,6 +314,11 @@ fn run_size(count: usize, adversarial: bool, persist: bool) {
             "snapshot_ms": snapshot_ms,
             "snapshot_bytes": snapshot_bytes,
             "reopen_ms": reopen_ms,
+            "eager_search_ms": eager_search_ms,
+            "lazy_open_ms": lazy_open_ms,
+            "lazy_search_build_ms": lazy_search_build_ms,
+            "lazy_search_after_ms": lazy_search_after_ms,
+            "lazy_hits": warm_hits.len(),
         });
     }
 
