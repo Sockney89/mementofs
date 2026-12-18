@@ -17,8 +17,9 @@ EXPORT_VERSION   = 1   (JSONL archive)
 ARCHIVE_VERSION  = 1   (encrypted archive magic)
 ```
 
-Readers accept their own version and older ones. Writers emit the newest. An unknown version is
-an `UnsupportedVersion` error; nothing is reset or guessed.
+From 1.0 on, readers accept every known 1.x version. Pre-1.0 formats are not migrated -- the v1
+WAL layout predates the current record set -- so use `export`/`import` instead. Writers emit the
+newest version. An unknown version is an `UnsupportedVersion` error; nothing is reset or guessed.
 
 ## WAL (`wal.log`)
 

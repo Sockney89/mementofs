@@ -11,8 +11,9 @@ until 1.0, the `0.x` series may still change things listed here, with a changelo
   `memento_write`, `memento_link`, `memento_forget`), their input schemas and their error payloads.
 - **Error codes:** the `ERR_*` codes and the JSON-RPC codes catalogued in [`errors.md`](errors.md).
 - **On-disk data:** WAL, snapshot, JSONL export and encrypted archive formats, as described in
-  [`storage-format.md`](storage-format.md). Readers accept their own version and older ones;
-  writers emit the newest. Unknown versions fail with `UnsupportedVersion`, never corrupt data.
+  [`storage-format.md`](storage-format.md). From 1.0 on, readers accept every known 1.x version;
+  pre-1.0 formats are migrated with `export`/`import`, not read directly. Unknown versions fail
+  with `UnsupportedVersion`, never corrupt data.
 - **Environment variables:** `MEMENTOFS_DATA_DIR`, `MEMENTOFS_SCOPE`, `MEMENTOFS_READ_ONLY`,
   `MEMENTOFS_MAX_WRITES`, `MEMENTOFS_EMBEDDER`, `MEMENTOFS_EMBED_MODEL`, `MEMENTOFS_MODEL_DIR`,
   `MEMENTOFS_EMBED_URL`, `MEMENTOFS_EMBED_DIMENSIONS`, `MEMENTOFS_PASSPHRASE`.

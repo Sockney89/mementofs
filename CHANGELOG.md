@@ -20,6 +20,24 @@ and the project adheres to [Semantic Versioning](https://semver.org/).
 - Crash-window tests (snapshot installed without a WAL reset, rotated backups
   before rename, writer errors) and an ignored soak harness.
 - The bridge now refuses a daemon whose internal IPC protocol differs.
+- Edge tests for empty WAL frames, empty snapshots, duplicate archive nodes,
+  modern tool-error envelopes, read limits, registry tag limits and embedding
+  backfill.
+
+### Fixed
+
+- Encrypted archives pin their Argon2id parameters explicitly, and a frozen
+  encrypted fixture is decrypted in the test suite so a future default change
+  cannot silently make old archives unreadable.
+- `links[].target_path` and `supersedes_path` are validated by the write
+  contract instead of silently becoming unresolvable pending links.
+- No-op `memento_link` calls no longer consume the session write budget.
+
+### Changed
+
+- Documentation now states that pre-1.0 on-disk formats are migrated with
+  `export`/`import`, not read directly; code still accepts exactly its own
+  version and rejects others cleanly.
 
 ## [0.10.0] - 2026-12-18
 
