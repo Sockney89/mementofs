@@ -245,20 +245,22 @@ fn torn_tail_fixture_recovers_the_snapshot() {
 
 #[test]
 fn unknown_snapshot_version_is_rejected_cleanly() {
-    let dir = tempfile::tempdir().unwrap();
-    let data = dir.path().join("data");
-    copy_dir(&fixtures().join("data"), &data);
+    for version in [1u16, 99] {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        copy_dir(&fixtures().join("data"), &data);
 
-    let snapshot_path = data.join("snapshot.bin");
-    let mut bytes = std::fs::read(&snapshot_path).unwrap();
-    bytes[8..10].copy_from_slice(&99u16.to_le_bytes());
-    std::fs::write(&snapshot_path, &bytes).unwrap();
+        let snapshot_path = data.join("snapshot.bin");
+        let mut bytes = std::fs::read(&snapshot_path).unwrap();
+        bytes[8..10].copy_from_slice(&version.to_le_bytes());
+        std::fs::write(&snapshot_path, &bytes).unwrap();
 
-    match PersistentStore::open(StorageConfig::new(&data)) {
-        Ok(_) => panic!("a future snapshot version must not open"),
-        Err(error) => assert!(
-            error.to_string().to_lowercase().contains("unsupported"),
-            "{error}"
-        ),
+        match PersistentStore::open(StorageConfig::new(&data)) {
+            Ok(_) => panic!("snapshot version {version} must not open"),
+            Err(error) => assert!(
+                error.to_string().to_lowercase().contains("unsupported"),
+                "version {version}: {error}"
+            ),
+        }
     }
 }

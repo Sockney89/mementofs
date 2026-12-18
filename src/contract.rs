@@ -177,6 +177,21 @@ pub fn validate(input: &WriteInput) -> Result<ValidatedWrite, Vec<ContractError>
     if let Some(error) = path_error(&input.path) {
         errors.push(error);
     }
+    if let Some((target, _)) = input
+        .links
+        .iter()
+        .find(|(target, _)| path_error(target).is_some())
+    {
+        let mut error = path_error(target).expect("checked above");
+        error.field = "links.target_path";
+        errors.push(error);
+    }
+    if let Some(supersedes) = &input.supersedes_path {
+        if let Some(mut error) = path_error(supersedes) {
+            error.field = "supersedes_path";
+            errors.push(error);
+        }
+    }
 
     let title_chars = input.title.chars().count();
     if !(MIN_TITLE_CHARS..=MAX_TITLE_CHARS).contains(&title_chars) || !is_single_line(&input.title)
@@ -559,6 +574,19 @@ mod tests {
         input.title = "x".repeat(80);
         input.summary = "x".repeat(120);
         assert!(validate(&input).is_ok());
+    }
+
+    #[test]
+    fn link_and_supersede_targets_must_be_valid_paths() {
+        let input = valid_input().with_link("Bad Path", EdgeRelation::Calls);
+        let errors = validate(&input).unwrap_err();
+        assert!(errors.iter().any(|error| {
+            error.code == ErrorCode::InvalidPath && error.field == "links.target_path"
+        }));
+
+        let input = valid_input().with_supersedes("also bad");
+        let errors = validate(&input).unwrap_err();
+        assert!(errors.iter().any(|error| error.field == "supersedes_path"));
     }
 
     #[test]

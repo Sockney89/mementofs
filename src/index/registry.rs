@@ -515,6 +515,9 @@ mod tests {
         assert_eq!(view.tags.len(), 2);
         assert_eq!(view.tags[0].tag, "one");
         assert_eq!(view.tags[0].count, 2);
+
+        let view = index.overview(store.node_map(), None, 0, NOW);
+        assert!(view.tags.is_empty());
     }
 
     #[test]

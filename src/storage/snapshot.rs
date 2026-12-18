@@ -432,6 +432,19 @@ mod tests {
     }
 
     #[test]
+    fn empty_store_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("snapshot.bin");
+        let store = MemoryStore::new();
+        save_store(&path, &store, &[], 1, 0).unwrap();
+
+        let loaded = load(&path).unwrap().unwrap();
+        assert_eq!(loaded.saved_at, 1);
+        assert!(loaded.store.nodes.is_empty());
+        assert!(loaded.store.edges.is_empty());
+    }
+
+    #[test]
     fn streamed_payload_is_the_v2_postcard_layout() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("snapshot.bin");

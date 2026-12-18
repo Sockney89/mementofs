@@ -594,6 +594,19 @@ mod tests {
     }
 
     #[test]
+    fn empty_frames_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wal.log");
+        let mut writer = WalWriter::open(&path).unwrap();
+        append(&mut writer, &frame(vec![]));
+        writer.sync().unwrap();
+
+        let replay = replay(&path).unwrap();
+        assert!(replay.records.is_empty());
+        assert_eq!(replay.valid_offset, replay.file_len);
+    }
+
+    #[test]
     fn checkpoint_keeps_the_suffix_and_the_writer_usable() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("wal.log");

@@ -83,6 +83,13 @@ impl SessionPolicy {
 }
 
 impl Session {
+    /// Spend one unit of the write budget, if any.
+    fn consume_write(&mut self) {
+        if let Some(budget) = &mut self.write_budget {
+            budget.remaining = budget.remaining.saturating_sub(1);
+        }
+    }
+
     /// Apply a `mementofs/scope` policy message.
     pub fn apply_policy(&mut self, params: &Value) -> Result<(), crate::scope::ScopeError> {
         self.scope = match params.get("scope").and_then(Value::as_str) {
@@ -314,7 +321,7 @@ fn call_tool(
         }
     }
 
-    let result = match name {
+    match name {
         "memento_overview" => {
             #[derive(Deserialize, Default)]
             #[serde(default, deny_unknown_fields)]
@@ -422,7 +429,10 @@ fn call_tool(
             }
             let mut guard = store.lock();
             match guard.write(input, now) {
-                Ok(receipt) => Ok(to_json(&receipt)),
+                Ok(receipt) => {
+                    session.consume_write();
+                    Ok(to_json(&receipt))
+                }
                 Err(PersistentError::Write(WriteError::Contract(errors))) => {
                     Err(ToolFailure::Tool(json!({ "errors": errors }).to_string()))
                 }
@@ -457,6 +467,9 @@ fn call_tool(
                         json!({ "code": "ERR_LINK", "message": error.to_string() }).to_string(),
                     )
                 })?;
+            if changed {
+                session.consume_write();
+            }
             Ok(json!({ "changed": changed }).to_string())
         }
         "memento_forget" => {
@@ -474,17 +487,11 @@ fn call_tool(
                     json!({ "code": "ERR_FORGET", "message": error.to_string() }).to_string(),
                 )
             })?;
+            session.consume_write();
             Ok(json!({ "forgotten": args.path, "reason": args.reason }).to_string())
         }
         other => Err(ToolFailure::Params(format!("unknown tool `{other}`"))),
-    };
-
-    if mutating && result.is_ok() {
-        if let Some(budget) = &mut session.write_budget {
-            budget.remaining = budget.remaining.saturating_sub(1);
-        }
     }
-    result
 }
 
 fn out_of_scope(scope: &Scope, paths: &[&str]) -> ToolFailure {
@@ -1133,6 +1140,89 @@ mod tests {
                 .unwrap()
                 .contains("ERR_WRITE_BUDGET_EXHAUSTED")
         );
+    }
+
+    #[test]
+    fn no_op_links_do_not_consume_the_write_budget() {
+        let (store, _dir) = test_store();
+        let mut session = Session {
+            initialized: true,
+            write_budget: Some(WriteBudget {
+                limit: 5,
+                remaining: 5,
+            }),
+            ..Session::default()
+        };
+
+        call(
+            &mut session,
+            &store,
+            "memento_write",
+            note("/projects/demo/a"),
+        );
+        call(
+            &mut session,
+            &store,
+            "memento_write",
+            note("/projects/demo/b"),
+        );
+        assert_eq!(session.write_budget.unwrap().remaining, 3);
+
+        let link = json!({
+            "source_path": "/projects/demo/a",
+            "target_path": "/projects/demo/b",
+            "relation": "calls"
+        });
+        call(&mut session, &store, "memento_link", link.clone());
+        assert_eq!(session.write_budget.unwrap().remaining, 2);
+
+        let repeat = call(&mut session, &store, "memento_link", link);
+        assert_eq!(
+            repeat["result"]["content"][0]["text"],
+            r#"{"changed":false}"#
+        );
+        assert_eq!(
+            session.write_budget.unwrap().remaining,
+            2,
+            "a no-op link does not spend budget"
+        );
+    }
+
+    #[test]
+    fn modern_tool_errors_keep_the_result_envelope() {
+        let (store, _dir) = test_store();
+        let mut session = Session::default();
+        let mut params = modern_params();
+        params["name"] = json!("memento_write");
+        params["arguments"] = json!({
+            "path": "bad",
+            "title": "Demo",
+            "summary": "A sufficiently long summary.",
+            "body": "body",
+            "tags": ["a", "b"],
+            "ttl_tier": "sprint"
+        });
+        let response =
+            handle_message(&mut session, &store, request(1, "tools/call", params), 0).unwrap();
+        assert_eq!(response["result"]["resultType"], "complete");
+        assert_eq!(response["result"]["isError"], true);
+    }
+
+    #[test]
+    fn read_rejects_more_than_five_paths() {
+        let (store, _dir) = test_store();
+        let mut session = Session {
+            initialized: true,
+            ..Session::default()
+        };
+        let paths: Vec<String> = (0..6).map(|i| format!("/projects/demo/{i}")).collect();
+        let response = call(
+            &mut session,
+            &store,
+            "memento_read",
+            json!({ "paths": paths }),
+        );
+        assert_eq!(response["error"]["code"], -32602);
     }
 
     #[test]

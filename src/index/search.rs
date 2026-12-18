@@ -705,6 +705,24 @@ mod tests {
     }
 
     #[test]
+    fn empty_store_returns_no_hits() {
+        let store = MemoryStore::new();
+        let engine = SearchEngine::new(None);
+        assert!(
+            engine
+                .search(&store, &SearchQuery::new("anything"), NOW)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            engine
+                .search(&store, &SearchQuery::default(), NOW)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn no_query_ranks_by_importance() {
         let store = populated_store();
         let engine = bm25_engine(&store);

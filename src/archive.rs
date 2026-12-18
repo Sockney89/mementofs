@@ -27,6 +27,21 @@ pub(crate) const EXPORT_VERSION: u16 = 1;
 const ENCRYPTED_MAGIC: &[u8] = b"MEMENTOFS-ENC-1\n";
 const SALT_LEN: usize = 16;
 const NONCE_LEN: usize = 24;
+// Frozen Argon2id parameters. Changing these breaks every existing archive;
+// bump the archive version instead. They equal the argon2 0.6 defaults.
+const KDF_M_COST_KIB: u32 = 19 * 1024;
+const KDF_T_COST: u32 = 2;
+const KDF_P_COST: u32 = 1;
+
+fn derive_key(passphrase: &[u8], salt: &[u8], key: &mut [u8; 32]) -> Result<(), ArchiveError> {
+    let params = argon2::Params::new(KDF_M_COST_KIB, KDF_T_COST, KDF_P_COST, Some(32))
+        .map_err(|error| ArchiveError::KeyDerivation(error.to_string()))?;
+    let argon = argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
+    argon
+        .hash_password_into(passphrase, salt, key)
+        .map_err(|error| ArchiveError::KeyDerivation(error.to_string()))?;
+    Ok(())
+}
 
 /// One line of a JSONL export.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -255,9 +270,7 @@ pub(crate) fn encrypt_archive(plaintext: &[u8], passphrase: &str) -> Result<Vec<
     getrandom::fill(&mut nonce).map_err(|error| ArchiveError::KeyDerivation(error.to_string()))?;
 
     let mut key = [0u8; 32];
-    argon2::Argon2::default()
-        .hash_password_into(passphrase.as_bytes(), &salt, &mut key)
-        .map_err(|error| ArchiveError::KeyDerivation(error.to_string()))?;
+    derive_key(passphrase.as_bytes(), &salt, &mut key)?;
 
     let cipher = XChaCha20Poly1305::new(&Key::try_from(key.as_slice()).expect("32-byte key"));
     let nonce = XNonce::try_from(nonce.as_slice()).expect("24-byte nonce");
@@ -294,9 +307,7 @@ pub(crate) fn decrypt_archive(data: &[u8], passphrase: &str) -> Result<Vec<u8>, 
     let ciphertext = &data[header..];
 
     let mut key = [0u8; 32];
-    argon2::Argon2::default()
-        .hash_password_into(passphrase.as_bytes(), salt, &mut key)
-        .map_err(|error| ArchiveError::KeyDerivation(error.to_string()))?;
+    derive_key(passphrase.as_bytes(), salt, &mut key)?;
 
     let cipher = XChaCha20Poly1305::new(&Key::try_from(key.as_slice()).expect("32-byte key"));
     let nonce = XNonce::try_from(nonce).expect("24-byte nonce");
@@ -412,5 +423,42 @@ mod tests {
         let first = encrypt_archive(b"same", "pass").unwrap();
         let second = encrypt_archive(b"same", "pass").unwrap();
         assert_ne!(first, second);
+    }
+
+    #[test]
+    fn frozen_encrypted_export_still_decrypts() {
+        // Guards the pinned Argon2 parameters: if they ever drift, this fails
+        // instead of silently making old archives unreadable.
+        let encrypted = include_bytes!("../tests/fixtures/format-v2/export.enc");
+        let plaintext = decrypt_archive(encrypted, "fixture-passphrase").unwrap();
+        let text = String::from_utf8(plaintext).unwrap();
+        assert!(text.contains("\"kind\":\"meta\""));
+        assert!(text.contains("/projects/fixture/alpha"));
+    }
+
+    #[test]
+    fn duplicate_nodes_are_rejected() {
+        let (state, _) = state();
+        let meta = r#"{"kind":"meta","format":"mementofs-export","version":1,"exported_at":0,"next_id":1}"#;
+        let node = serde_json::to_string(&ExportRecord::Node {
+            node: state.nodes[0].clone(),
+        })
+        .unwrap();
+        let archive = format!("{meta}\n{node}\n{node}\n");
+        assert!(matches!(
+            import_jsonl(archive.as_bytes()),
+            Err(ArchiveError::DuplicateNode(_))
+        ));
+    }
+
+    #[test]
+    fn vector_for_a_missing_node_is_rejected() {
+        let meta = r#"{"kind":"meta","format":"mementofs-export","version":1,"exported_at":0,"next_id":1}"#;
+        let vector = r#"{"kind":"vector","node_id":9,"vector":[1,2]}"#;
+        let archive = format!("{meta}\n{vector}\n");
+        assert!(matches!(
+            import_jsonl(archive.as_bytes()),
+            Err(ArchiveError::MissingNode(9))
+        ));
     }
 }

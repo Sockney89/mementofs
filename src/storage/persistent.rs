@@ -1109,6 +1109,32 @@ mod tests {
     }
 
     #[test]
+    fn backfill_embeddings_fills_only_missing_vectors() {
+        use crate::index::vector::MockEmbedder;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, _) = PersistentStore::open_with_embedder(
+            StorageConfig::new(dir.path()),
+            Box::new(MockEmbedder::new(32)),
+        )
+        .unwrap();
+        store.write(input("/projects/demo/a"), 1).unwrap();
+        store.write(input("/projects/demo/b"), 2).unwrap();
+
+        let id = store.store().node("/projects/demo/a").unwrap().id;
+        // Simulate a memory written before the embedder existed.
+        store.search.remove(id);
+        assert!(!store.search.has_vector(id));
+
+        assert_eq!(store.backfill_embeddings(3, true).unwrap(), 1);
+        assert!(!store.search.has_vector(id), "a dry run does not embed");
+
+        assert_eq!(store.backfill_embeddings(4, false).unwrap(), 1);
+        assert!(store.search.has_vector(id));
+        assert_eq!(store.backfill_embeddings(5, false).unwrap(), 0);
+    }
+
+    #[test]
     fn wal_budget_forces_compaction_or_rejects() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = StorageConfig::new(dir.path());
