@@ -128,6 +128,16 @@ mementofs compact [--purge-expired] [--purge-superseded-older-than DAYS] [--purg
 - **Graph:** typed edges, `[[/virtual/path]]` wikilinks, forward links that resolve when the target appears, supersede links, and hydrated "Information Scent" (linked paths with importance, TTL and summaries) on read.
 - **Durability:** mutations go to a WAL, snapshots compact it, and one daemon owns the data directory under an exclusive lock.
 
+## Search and ranking
+
+`SearchEngine` implements the specification's two-stage Layer 2 lookup: a bitmap/tag + path-prefix + expiry/supersede pre-filter, then scoring.
+
+- Lexical: BM25 (`k1 = 1.2`, `b = 0.75`) with field boosts title 3.0, tags 2.5, summary 2.0, body 1.0; raw scores normalize as `raw / (raw + 1)`.
+- Semantic (optional): L2-normalized, i8-quantized vectors compared by cosine; see [Embedders](#embedders-optional).
+- Ranking: `0.45·semantic + 0.35·lexical + 0.20·importance`, or `0.75·lexical + 0.25·importance` when running lexical-only.
+- Results are header-only envelopes (path, title, summary, tags, TTL, importance, timestamps, read count, supersede pointers) and never include bodies.
+- Lexical scoring walks query-term postings and keeps a bounded top-K heap. The daemon warms the index in the background for large stores; search returns `ERR_INDEX_WARMING` until ready (`status --json` shows `index_state`).
+
 ## Configuration
 
 The data directory is `--data-dir <DIR>` or `MEMENTOFS_DATA_DIR`, defaulting to the platform local data directory:

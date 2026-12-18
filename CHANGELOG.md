@@ -5,6 +5,23 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- Lazy lexical-index warm-up in the daemon for large stores: nodes are indexed
+  in a background task, writes and deletes during the build are replayed, and
+  `memento_search` returns `ERR_INDEX_WARMING` until it is ready.
+  `StorageConfig::lazy_search` / `lazy_search_threshold` control it; the
+  library and standalone mode stay eager.
+- Startup profile now splits the state rebuild into nodes, tags, edges,
+  pending links and registry (`MEMENTOFS_PROFILE_OPEN=1`).
+
+### Changed
+
+- State rebuild pre-sizes its maps and builds tag bitmaps in bulk from sorted
+  node ids instead of inserting them one at a time.
+
 ## [0.9.0] - 2026-12-18
 
 ### Added

@@ -104,6 +104,32 @@ Reassessment:
 - **Background compaction** is implemented and tested, including the stale-job/snapshot-generation
   guard.
 
+## 0.10 status (scale completion)
+
+Implemented:
+
+- The state rebuild pre-sizes its maps and builds tag bitmaps in bulk
+  (`RoaringBitmap::from_sorted_iter`); the gated profile now splits nodes, tags, edges, pending
+  links and registry.
+- The daemon opens with a lazy lexical index when the store has at least 10k nodes
+  (`lazy_search_threshold`): the node set is cloned, indexed in a background blocking task, and
+  writes/deletes during the build are replayed from a dirty set. Search returns
+  `ERR_INDEX_WARMING` until ready; shutdown cancels the build and a generation guard discards
+  stale results.
+
+Not done / decision:
+
+- **WAND was not implemented.** The dominant measured case is a single very common term, where
+  every document matches and upper-bound pruning has little to work with; a real implementation
+  also needs doc-ordered postings and block-max statistics instead of the current `HashMap`
+  postings. The experiment stays open and should be attempted only with a benchmark budget.
+- **Tiering remains deferred.** The last complete 1M run was 1.00 GB tracked / 1.98 GB RSS; the
+  adversarial shape projects to ~9.7 GB at 1M and is the trigger to revisit.
+- **The 1M re-measurement for open latency and search-ready latency was not run** in this
+  session (heavy benchmark runs were explicitly out of scope). The provisional envelope is
+  therefore unchanged: smooth up to 100k; supported up to 1M with open < 10 s and search-ready
+  < 20 s; best effort beyond. It must be re-measured before any 1.0 promise.
+
 ## 0.9 outcome (startup: sharded index and bulk rebuild)
 
 Implemented:

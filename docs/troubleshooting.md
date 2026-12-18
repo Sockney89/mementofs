@@ -88,5 +88,7 @@ no recovery without the passphrase.
   field says how.
 - `ERR_OUT_OF_SCOPE`: the session was started with `--scope`/`MEMENTOFS_SCOPE` and the path (or a
   link/wikilink/supersedes target) is outside it. Retry inside the scope, or reconnect without it.
+- `ERR_INDEX_WARMING`: the daemon is still building the search index after startup. Retry in a
+  moment; `mementofs status --json` shows `index_state`.
 - `ERR_WRITE`, `ERR_READ`, `ERR_LINK`, `ERR_FORGET`, `ERR_SEARCH`: a storage or graph failure; check
   `daemon.log` and `mementofs doctor`.
