@@ -25,6 +25,13 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      - name: Release metadata guard
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          grep -q "v${VERSION}" README.md
+          grep -q "## \[${VERSION}\]" CHANGELOG.md
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
