@@ -345,14 +345,13 @@ fn rss_bytes() -> Option<u64> {
 fn rss_bytes() -> Option<u64> {
     if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
         for line in status.lines() {
-            if let Some(rest) = line.strip_prefix("VmRSS:") {
-                if let Some(kb) = rest
+            if let Some(rest) = line.strip_prefix("VmRSS:")
+                && let Some(kb) = rest
                     .split_whitespace()
                     .next()
                     .and_then(|value| value.parse::<u64>().ok())
-                {
-                    return Some(kb * 1024);
-                }
+            {
+                return Some(kb * 1024);
             }
         }
     }
