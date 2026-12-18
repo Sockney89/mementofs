@@ -4,11 +4,11 @@ Local-only, in-memory semantic graph filesystem for AI coding agents, exposed ov
 
 MementoFS gives coding agents shared, cross-project long-term memory: atomic notes addressed by virtual POSIX-like paths, discovered through a compact registry and searched by header, without reading whole repositories into context.
 
-> **Latest release: v0.8.0** -- containment, memory lifecycle and the storage/startup performance work, on top of v0.6.0 (the first tagged release). Prebuilt binaries for Windows, Linux and macOS are attached to [GitHub Releases](https://github.com/Sockney89/mementofs/releases). The core loop has been verified end to end in OpenCode across two independent project sessions -- see [`docs/dogfood.md`](docs/dogfood.md).
+> **Latest release: v0.9.0** -- local ONNX embeddings, duplicate consolidation and the memory-trust work, on top of the containment/lifecycle and storage/startup passes. Prebuilt binaries for Windows, Linux and macOS are attached to [GitHub Releases](https://github.com/Sockney89/mementofs/releases). The core loop has been verified end to end in OpenCode across two independent project sessions -- see [`docs/dogfood.md`](docs/dogfood.md).
 
 ## Status
 
-Early development, but the initial roadmap is complete. **v0.6.0** covers milestones 1-4 of the specification plus the hardening, data-protection, scale and integration passes:
+Early development, but the initial roadmap is complete. **v0.9.0** covers milestones 1-4 of the specification plus the hardening, data-protection, scale, integration, containment, memory-trust and embedding passes:
 
 - the domain model (`MemoryNode`, `TtlTier`, `EdgeRelation`)
 - strict write-time contract validation with structured error codes
@@ -21,9 +21,11 @@ Early development, but the initial roadmap is complete. **v0.6.0** covers milest
 - hardening: snapshot backups, hard-kill recovery and concurrency stress tests, same-user verification on both Unix and Windows IPC, and a benchmark suite
 - data protection: a poisoned-store safety state after WAL failures, optional node/WAL limits, portable JSONL export/import, passphrase-encrypted archives, `doctor`, `restore-backup` and `compact`
 - scale: an incremental directory/tag index (overview no longer scans the corpus), postings-driven BM25 with a bounded top-K heap, 100k-node benchmarks and a memory-footprint harness
-- storage performance (unreleased): streaming snapshots, hard-linked backups, background compaction with WAL checkpointing, parallel sharded index rebuild, bulk registry rebuild, and a ~29% smaller registry footprint at 1M nodes
+- storage performance: streaming snapshots, hard-linked backups, background compaction with WAL checkpointing, parallel sharded index rebuild, bulk registry rebuild, and a ~29% smaller registry footprint at 1M nodes
 - integration: dual-era MCP (`server/discover` and stateless 2026-07-28 requests alongside the legacy handshake), CLI argument helpers, tool listing, setup snippets, completions and a per-user service installer
-- operations: 0.6.0 release packaging, daemon file logging with rotation, service restart/log access, richer status, live doctor mode and friendly memory verbs
+- operations: release packaging, daemon file logging with rotation, service restart/log access, richer status, live doctor mode and friendly memory verbs
+- memory trust: read-only and write-budgeted sessions, unused-memory reports with opt-in pruning, lifecycle metadata in search/read envelopes, audit client/session ids, and a provenance design note
+- embeddings and consolidation: optional local ONNX embeddings (`local-embed`), Ollama CLI wiring, `reindex`, duplicate clusters and `consolidate` merge drafts
 
 The API and on-disk formats may still change before 1.0.
 
