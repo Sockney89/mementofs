@@ -29,6 +29,7 @@ serde_json = "1.0.157"
 smallvec = "1.16.6"
 thiserror = "2.0.21"
 tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "sync", "time", "signal"] }
+toml = "1.2.3"
 ureq = { version = "3.6.0", default-features = false, features = ["json"], optional = true }
 
 [dev-dependencies]

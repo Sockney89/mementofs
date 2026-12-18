@@ -16,6 +16,7 @@ pub mod storage;
 pub mod store;
 
 mod archive;
+mod config;
 mod logging;
 mod maintenance;
 mod scope;

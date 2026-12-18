@@ -30,7 +30,7 @@ use crate::ipc::{self, Endpoint, IpcStream};
 use crate::model::{EdgeRelation, MemoryNode, SECS_PER_DAY, TtlTier};
 use crate::scope::Scope;
 use crate::storage::{PersistentStore, StorageConfig};
-use crate::{archive, logging, maintenance, service};
+use crate::{archive, config::FileConfig, logging, maintenance, service};
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -41,6 +41,9 @@ pub struct Cli {
     /// Data directory (default: platform local data dir, or MEMENTOFS_DATA_DIR).
     #[arg(long, global = true, env = "MEMENTOFS_DATA_DIR", value_name = "DIR")]
     data_dir: Option<PathBuf>,
+    /// Configuration file (default: <data-dir>/mementofs.toml).
+    #[arg(long, global = true, env = "MEMENTOFS_CONFIG", value_name = "FILE")]
+    config: Option<PathBuf>,
     /// Contain this session to a virtual path prefix.
     #[arg(long, global = true, env = "MEMENTOFS_SCOPE", value_name = "PATH", value_parser = parse_scope)]
     scope: Option<Scope>,
@@ -216,6 +219,14 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Show the effective daemon and embedder configuration.
+    Config {
+        /// Machine-readable output.
+        #[arg(long)]
+        json: bool,
+        #[command(flatten)]
+        embedder: EmbedderArgs,
+    },
     /// Show the daemon log.
     Logs {
         /// Number of trailing lines to print.
@@ -339,7 +350,7 @@ enum Command {
     },
 }
 
-#[derive(Debug, clap::Args)]
+#[derive(Debug, Clone, clap::Args)]
 struct EmbedderArgs {
     /// Embedding backend: none, local or ollama.
     #[arg(long, env = "MEMENTOFS_EMBEDDER", value_name = "BACKEND")]
@@ -359,6 +370,17 @@ struct EmbedderArgs {
 }
 
 impl EmbedderArgs {
+    /// Fill unset CLI/env values from the config file.
+    fn merged(&self, file: &crate::config::EmbedderConfig) -> Self {
+        Self {
+            embedder: self.embedder.clone().or_else(|| file.backend.clone()),
+            embed_model: self.embed_model.clone().or_else(|| file.model.clone()),
+            model_dir: self.model_dir.clone().or_else(|| file.model_dir.clone()),
+            embed_url: self.embed_url.clone().or_else(|| file.url.clone()),
+            embed_dimensions: self.embed_dimensions.or(file.dimensions),
+        }
+    }
+
     fn build(&self) -> Result<Option<Box<dyn Embedder>>, BoxError> {
         let Some(name) = self.embedder.as_deref() else {
             return Ok(None);
@@ -438,10 +460,16 @@ pub async fn run() -> Result<(), BoxError> {
 
     let cli = Cli::parse();
     let data_dir = resolve_data_dir(cli.data_dir)?;
+    let config_path = cli
+        .config
+        .clone()
+        .unwrap_or_else(|| data_dir.join(crate::config::CONFIG_FILE));
+    let file_config = FileConfig::load(&config_path)?.unwrap_or_default();
     let session = SessionOptions {
         scope: cli.scope,
         read_only: cli.read_only,
         max_writes: cli.max_writes,
+        config_path: cli.config.clone(),
     };
 
     match cli.command {
@@ -453,7 +481,9 @@ pub async fn run() -> Result<(), BoxError> {
             if stop {
                 daemon::stop(&data_dir).await?;
             } else {
-                daemon::run(data_dir, log_file, embedder.build()?).await?;
+                let log_file = log_file.or_else(|| file_config.daemon.log_file.clone());
+                let embedder = embedder.merged(&file_config.embedder).build()?;
+                daemon::run(data_dir, log_file, embedder, file_config).await?;
             }
         }
         Command::Mcp {
@@ -461,13 +491,26 @@ pub async fn run() -> Result<(), BoxError> {
             embedder,
         } => {
             if standalone {
-                run_standalone(data_dir, &session, embedder.build()?).await?;
+                run_standalone(
+                    data_dir,
+                    &session,
+                    embedder.merged(&file_config.embedder).build()?,
+                    &file_config,
+                )
+                .await?;
             } else {
                 run_bridge(data_dir, &session).await?;
             }
         }
         Command::Reindex { dry_run, embedder } => {
-            run_reindex(&data_dir, dry_run, embedder.build()?)?;
+            run_reindex(
+                &data_dir,
+                dry_run,
+                embedder.merged(&file_config.embedder).build()?,
+            )?;
+        }
+        Command::Config { json, embedder } => {
+            run_config(&data_dir, &config_path, &file_config, &embedder, json)?;
         }
         Command::Call {
             tool,
@@ -683,10 +726,12 @@ async fn run_standalone(
     data_dir: PathBuf,
     session: &SessionOptions,
     embedder: Option<Box<dyn Embedder>>,
+    file_config: &FileConfig,
 ) -> io::Result<()> {
     daemon::ensure_data_dir(&data_dir)?;
     let _lock = DataDirLock::acquire(&data_dir)?;
-    let config = StorageConfig::new(&data_dir);
+    let mut config = StorageConfig::new(&data_dir);
+    file_config.apply(&mut config).map_err(io::Error::other)?;
     let (store, report) = match embedder {
         Some(embedder) => PersistentStore::open_with_embedder(config, embedder),
         None => PersistentStore::open(config),
@@ -718,7 +763,7 @@ async fn run_standalone(
 async fn run_bridge(data_dir: PathBuf, session: &SessionOptions) -> io::Result<()> {
     daemon::ensure_data_dir(&data_dir)?;
     let endpoint = Endpoint::for_data_dir(&data_dir);
-    let stream = ensure_daemon(&endpoint, &data_dir).await?;
+    let stream = ensure_daemon(&endpoint, &data_dir, session.config_path.as_deref()).await?;
     let (reader, mut writer) = tokio::io::split(stream);
 
     if let Some(notification) = session.notification() {
@@ -753,7 +798,11 @@ where
     writer.shutdown().await
 }
 
-async fn ensure_daemon(endpoint: &Endpoint, data_dir: &Path) -> io::Result<IpcStream> {
+async fn ensure_daemon(
+    endpoint: &Endpoint,
+    data_dir: &Path,
+    config_path: Option<&Path>,
+) -> io::Result<IpcStream> {
     if let Ok(Ok(stream)) =
         tokio::time::timeout(Duration::from_millis(100), ipc::connect(endpoint)).await
     {
@@ -761,7 +810,7 @@ async fn ensure_daemon(endpoint: &Endpoint, data_dir: &Path) -> io::Result<IpcSt
         return Ok(stream);
     }
 
-    spawn_daemon(data_dir)?;
+    spawn_daemon(data_dir, config_path)?;
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         if let Ok(Ok(stream)) =
@@ -795,7 +844,7 @@ fn check_daemon_protocol(discovery: Option<&daemon::Discovery>) -> io::Result<()
     Ok(())
 }
 
-fn spawn_daemon(data_dir: &Path) -> io::Result<std::process::Child> {
+fn spawn_daemon(data_dir: &Path, config_path: Option<&Path>) -> io::Result<std::process::Child> {
     let executable = std::env::current_exe()?;
     let log_path = data_dir.join("daemon.log");
     let mut command = ProcessCommand::new(executable);
@@ -808,6 +857,9 @@ fn spawn_daemon(data_dir: &Path) -> io::Result<std::process::Child> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    if let Some(config_path) = config_path {
+        command.arg("--config").arg(config_path);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -828,6 +880,8 @@ struct SessionOptions {
     scope: Option<Scope>,
     read_only: bool,
     max_writes: Option<u32>,
+    /// Explicit `--config` path, forwarded to an auto-spawned daemon.
+    config_path: Option<PathBuf>,
 }
 
 impl SessionOptions {
@@ -892,7 +946,7 @@ async fn run_tool(
 ) -> Result<(), BoxError> {
     daemon::ensure_data_dir(data_dir)?;
     let endpoint = Endpoint::for_data_dir(data_dir);
-    let stream = ensure_daemon(&endpoint, data_dir).await?;
+    let stream = ensure_daemon(&endpoint, data_dir, session.config_path.as_deref()).await?;
     let (reader, mut writer) = tokio::io::split(stream);
     let mut reader = BufReader::new(reader);
 
@@ -1162,6 +1216,104 @@ fn run_logs(data_dir: &Path, lines: usize, follow: bool) -> Result<(), BoxError>
             offset = len;
         }
     }
+}
+
+fn config_source<T>(raw: &Option<T>, env: &str, file: &Option<T>) -> &'static str {
+    if raw.is_some() {
+        if std::env::var(env).is_ok() {
+            "env"
+        } else {
+            "cli"
+        }
+    } else if file.is_some() {
+        "config"
+    } else {
+        "default"
+    }
+}
+
+fn run_config(
+    data_dir: &Path,
+    config_path: &Path,
+    file_config: &FileConfig,
+    embedder_args: &EmbedderArgs,
+    as_json: bool,
+) -> Result<(), BoxError> {
+    let mut storage = StorageConfig::new(data_dir);
+    file_config.apply(&mut storage)?;
+    let merged = embedder_args.merged(&file_config.embedder);
+
+    let value = json!({
+        "data_dir": data_dir.display().to_string(),
+        "config_file": if config_path.exists() { json!(config_path.display().to_string()) } else { Value::Null },
+        "daemon": {
+            "log_file": file_config.daemon.log_file.as_ref().map(|path| path.display().to_string()),
+            "sync_policy": format!("{:?}", storage.sync_policy).to_lowercase(),
+            "snapshot_bytes_threshold": storage.snapshot_bytes_threshold,
+            "snapshot_record_threshold": storage.snapshot_record_threshold,
+            "snapshot_backups": storage.snapshot_backups,
+            "expiry_grace_secs": storage.expiry_grace_secs,
+            "lazy_search": storage.lazy_search,
+            "lazy_search_threshold": storage.lazy_search_threshold,
+            "max_nodes": storage.max_nodes,
+            "max_wal_bytes": storage.max_wal_bytes,
+        },
+        "embedder": {
+            "backend": merged.embedder,
+            "model": merged.embed_model,
+            "model_dir": merged.model_dir.as_ref().map(|path| path.display().to_string()),
+            "url": merged.embed_url,
+            "dimensions": merged.embed_dimensions,
+        },
+        "sources": {
+            "embedder": config_source(&embedder_args.embedder, "MEMENTOFS_EMBEDDER", &file_config.embedder.backend),
+            "embed_model": config_source(&embedder_args.embed_model, "MEMENTOFS_EMBED_MODEL", &file_config.embedder.model),
+            "model_dir": config_source(&embedder_args.model_dir, "MEMENTOFS_MODEL_DIR", &file_config.embedder.model_dir),
+            "embed_url": config_source(&embedder_args.embed_url, "MEMENTOFS_EMBED_URL", &file_config.embedder.url),
+            "embed_dimensions": config_source(&embedder_args.embed_dimensions, "MEMENTOFS_EMBED_DIMENSIONS", &file_config.embedder.dimensions),
+        }
+    });
+
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&value)?);
+        return Ok(());
+    }
+
+    println!("data dir: {}", data_dir.display());
+    println!(
+        "config file: {}",
+        if config_path.exists() {
+            config_path.display().to_string()
+        } else {
+            "none".to_string()
+        }
+    );
+    println!(
+        "embedder: {} (model {}, dir {}, url {}, dims {})",
+        value["embedder"]["backend"],
+        value["embedder"]["model"],
+        value["embedder"]["model_dir"],
+        value["embedder"]["url"],
+        value["embedder"]["dimensions"]
+    );
+    println!(
+        "sources: backend={}, model={}, model_dir={}, url={}, dims={}",
+        value["sources"]["embedder"],
+        value["sources"]["embed_model"],
+        value["sources"]["model_dir"],
+        value["sources"]["embed_url"],
+        value["sources"]["embed_dimensions"]
+    );
+    println!(
+        "daemon: sync={}, backups={}, snapshot={} B / {} records, max nodes={}, max WAL={} B",
+        value["daemon"]["sync_policy"],
+        value["daemon"]["snapshot_backups"],
+        value["daemon"]["snapshot_bytes_threshold"],
+        value["daemon"]["snapshot_record_threshold"],
+        value["daemon"]["max_nodes"],
+        value["daemon"]["max_wal_bytes"]
+    );
+    Ok(())
 }
 
 async fn run_stats(data_dir: &Path, prefix: Option<&str>, as_json: bool) -> Result<(), BoxError> {

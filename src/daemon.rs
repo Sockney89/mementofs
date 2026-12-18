@@ -108,10 +108,11 @@ fn remove_discovery(data_dir: &Path) {
 }
 
 /// Run the daemon until SIGINT/SIGTERM or a `mementofs/shutdown` request.
-pub async fn run(
+pub(crate) async fn run(
     data_dir: PathBuf,
     log_file: Option<PathBuf>,
     embedder: Option<Box<dyn Embedder>>,
+    file_config: crate::config::FileConfig,
 ) -> Result<(), BoxError> {
     match &log_file {
         Some(path) => logging::init_file(path)?,
@@ -124,10 +125,14 @@ pub async fn run(
     let mut listener = IpcListener::bind(&endpoint).await?;
     logging::init_audit(&data_dir.join("audit.log"))?;
     let mut config = StorageConfig::new(&data_dir);
+    file_config.apply(&mut config)?;
     // The daemon compacts in the background instead of inside requests.
     config.auto_compact = false;
-    // And builds the lexical index in the background so startup stays fast.
-    config.lazy_search = true;
+    // And builds the lexical index in the background so startup stays fast,
+    // unless the config file explicitly asks for eager indexing.
+    if file_config.daemon.lazy_search.is_none() {
+        config.lazy_search = true;
+    }
     let (store, report) = match embedder {
         Some(embedder) => PersistentStore::open_with_embedder(config, embedder)?,
         None => PersistentStore::open(config)?,
