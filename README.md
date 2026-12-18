@@ -68,7 +68,7 @@ local data directory (`%LOCALAPPDATA%\mementofs` on Windows, `~/.local/share/mem
 ## CLI
 
 ```sh
-mementofs [--data-dir DIR] [--scope PATH] <command>
+mementofs [--data-dir DIR] [--scope PATH] [--read-only] [--max-writes N] <command>
 mementofs daemon [--stop] [--log-file FILE]     # shared daemon
 mementofs mcp [--standalone]                    # MCP over stdio (bridge or in-process)
 mementofs call <tool> [json] [--arg k=v ...]    # generic tool call; @file or - for stdin
@@ -78,6 +78,7 @@ mementofs service install|uninstall|restart|status
 mementofs status [--json] | logs [--lines N] [--follow]
 mementofs stats [--prefix PATH] [--json]
 mementofs duplicates [--prefix PATH] [--threshold F] [--clusters] [--json]
+mementofs unused [--prefix PATH] [--older-than DAYS] [--json]
 mementofs consolidate <PATH> [--json]
 mementofs audit [--prefix PATH] [--limit N] [--json]
 mementofs reindex [--dry-run] [--embedder local|ollama]
@@ -126,7 +127,7 @@ MEMENTOFS_SCOPE=/projects/purchase-rw mementofs read /projects/purchase-rw/overv
 - Cross-scope scent links are hidden from reads.
 - `audit.log` in the data directory records each tool call (scope, tool, path-like fields, outcome); it never records bodies or summaries.
 
-This is a guardrail, not an authorization boundary: a same-user process can connect without a scope or choose another one. Real isolation means a separate OS user and data directory. The default remains unscoped.
+This is a guardrail, not an authorization boundary: a same-user process can connect without a scope or choose another one. Real isolation means a separate OS user and data directory. The default remains unscoped. `--read-only` rejects every mutating tool, and `--max-writes N` allows N successful mutations per session; both are passed to the daemon as session policy, and neither is authentication.
 
 ## Memory lifecycle
 
@@ -136,14 +137,17 @@ mementofs duplicates --threshold 0.8
 mementofs duplicates --clusters
 mementofs consolidate /projects/purchase-rw/overview/project-overview
 mementofs audit --limit 50
+mementofs unused --older-than 30
 mementofs doctor --json                 # daemon stopped: checks integrity too
 mementofs compact --dry-run
-mementofs compact --purge-expired --purge-superseded-older-than 90
+mementofs compact --purge-expired --purge-superseded-older-than 90 --purge-unread-older-than 30
 ```
 
 `stats` reports active/expired/superseded nodes, tags, edges and pending links per namespace.
-`duplicates` finds identical and near-duplicate headers (no automatic merging). `audit` summarizes
-the containment audit log. `doctor` now checks graph invariants in addition to file checksums.
+`duplicates` finds identical and near-duplicate headers (no automatic merging). `unused` lists
+never-read memories older than N days, and `compact --purge-unread-older-than` removes them only
+when asked. `audit` summarizes the containment audit log. `doctor` now checks graph invariants in
+addition to file checksums.
 See [`docs/lifecycle.md`](docs/lifecycle.md) for the monthly routine, interpretation and retention
 guidance.
 
@@ -226,6 +230,7 @@ The technical specification is the source of truth for the design: [`MEMENTOFS_S
 - [`BENCHMARKS.md`](BENCHMARKS.md) -- benchmark methodology and results
 - [`docs/troubleshooting.md`](docs/troubleshooting.md) -- recovery and diagnostics
 - [`docs/lifecycle.md`](docs/lifecycle.md) -- memory hygiene and retention
+- [`docs/provenance.md`](docs/provenance.md) -- provenance design note for a future format v3
 - [`docs/scale-decision.md`](docs/scale-decision.md) -- 1M-node measurements and next steps
 - [`docs/dogfood.md`](docs/dogfood.md) -- OpenCode dogfood notes
 

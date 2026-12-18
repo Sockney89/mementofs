@@ -16,6 +16,16 @@ and the project adheres to [Semantic Versioning](https://semver.org/).
   Rust 1.88+; the default build still supports 1.85.
 - Duplicate clustering (`mementofs duplicates --clusters`) and
   `mementofs consolidate <PATH>` merge drafts for agent-driven consolidation.
+- Read-only sessions (`--read-only`) and per-session write budgets
+  (`--max-writes`), enforced by the daemon for `memento_write`,
+  `memento_link` and `memento_forget`.
+- `mementofs unused` and `compact --purge-unread-older-than` for never-read
+  memories.
+- Search hits now expose `node_id`, `created_at`, `last_accessed_at`,
+  `access_count`, `superseded_by` and the superseding path; read headers show
+  creation age and read count.
+- Audit entries record the MCP client and client session id when provided.
+- Provenance design note for a future storage format v3 (`docs/provenance.md`).
 
 ## [0.8.0] - 2026-12-17
 

@@ -8,7 +8,8 @@ behind your back. These commands keep the graph healthy.
 
 ```sh
 mementofs stats --json                 # what is in the graph
-mementofs duplicates --threshold 0.8    # redundant notes
+mementofs duplicates --clusters        # redundant notes
+mementofs unused --older-than 30       # never read back
 mementofs audit --limit 50              # what agents actually called
 mementofs daemon --stop
 mementofs doctor --json                # file + graph integrity
@@ -61,6 +62,22 @@ Nothing is merged automatically on purpose.
 
 Nothing is merged automatically: the draft is a starting point, and the agent should distill the
 bodies instead of keeping the concatenation.
+
+## Pruning what nobody read
+
+`mementofs unused --older-than 30` lists memories with `access_count == 0` that are older than 30
+days, are not expired and were not superseded. Reading a memory (or any scent-rich `memento_read`)
+increments the count, so the list shrinks as notes prove useful.
+
+Removal is always explicit:
+
+```sh
+mementofs compact --purge-unread-older-than 30 --dry-run
+mementofs compact --purge-unread-older-than 30
+```
+
+There is no automatic unread purge. If a note was never read but still matters, read it once or
+keep it out of the purge window.
 
 ## Interpreting `audit`
 
