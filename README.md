@@ -224,6 +224,8 @@ cargo test --release --test mcp_e2e ipc_latency -- --ignored --nocapture   # IPC
 
 Results are hardware-specific and deliberately not asserted against the specification's targets. The 5 ms IPC figure is a target that the current harness meets at p95 on one machine -- not a guarantee. Current numbers and methodology: [`BENCHMARKS.md`](BENCHMARKS.md).
 
+Measured scale envelope on the development machine (1M nodes): daemon open ~8 s, search-ready ~14 s, ~2 GB RSS, overview ~0.1 ms. Selective queries are milliseconds; all-match common-term queries can take seconds. 100k memories is the smooth tier.
+
 ## Goals
 
 We are aiming for:

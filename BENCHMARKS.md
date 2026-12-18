@@ -86,22 +86,25 @@ Windows, 16 GiB, release, medians. Figures vary by 10-70% between runs on a shar
 |---|---:|---:|
 | Tracked memory | 102 MB | 1.00 GB |
 | Process RSS | 182 MB | 1.98 GB |
-| Overview (root) | ~85-110 us | ~85-150 us |
-| Search, rare term | 0.17 ms | 0.74 ms |
-| Search, common term | 153 ms | ~1.5-2.8 s |
-| Snapshot | 1.2 s | 11-38 s* |
-| Reopen | 1.3 s | 22.6 s |
+| Overview (root) | ~85-110 us | ~85-126 us |
+| Search, rare term | 0.17 ms | 0.33 ms |
+| Search, common term | 153 ms | ~2.0 s |
+| Snapshot | 1.2 s | 11-18 s* |
+| Reopen (eager) | 1.3 s | 13.7 s |
+| Open (lazy) | -- | **7.95 s** |
+| Search-ready (lazy + build) | -- | **~14.1 s** |
 
 For comparison, the 0.7 baseline was 143 MB/1.41 GB tracked, 246 MB/2.71 GB RSS, 4.3 s/55.5 s
 reopen and 0.63 s/73.6 s snapshot at 100k/1M.
 
-\* Snapshot variance is high because the 1M runs shared the machine with other work. The current
-encoder streams the payload and never holds two 386 MB copies.
+\* Snapshot variance is high across runs. The current encoder streams the payload, never holds
+two 386 MB copies, and hard-links backups where the filesystem supports it.
 
-The 1M open profile after the startup work: snapshot load 1.9 s, state rebuild 8.9 s, BM25 rebuild
-9.7 s, WAL replay 0.4 ms. Reopen improved from 55.5 s to 22.6 s (-59%), but the <10 s target is
-not met; a lazy or persisted index is the next lever. Memory per node is 1004 B at 1M (-29% vs
-0.7), overview is flat, and common-term search remains the other open problem.
+The 1M open profile after the 0.10 work: snapshot load 1.5 s, state rebuild 6.1 s (registry 4.1 s,
+tags 1.1 s, nodes 0.9 s), BM25 rebuild 6.2 s. The daemon's lazy path opens in 7.95 s and finishes
+the index 6.2 s later, meeting the provisional envelope (open <10 s, search-ready <20 s). Memory
+per node is 1004 B (-29% vs 0.7), overview is flat, and all-match common-term search remains the
+open problem.
 
 The adversarial 100k corpus (8 tags, deep paths, every node matching the query) measured 3775 B/node
 and 223 ms per common-term search before the registry refactor; it was not re-run afterwards.

@@ -21,6 +21,9 @@ and the project adheres to [Semantic Versioning](https://semver.org/).
 
 - State rebuild pre-sizes its maps and builds tag bitmaps in bulk from sorted
   node ids instead of inserting them one at a time.
+- Opening a snapshot moves the decoded state into the store instead of cloning it.
+- Measured 1M envelope after this work: lazy open 7.95 s, search-ready ~14.1 s,
+  ~2 GB RSS (Windows, 16 GiB machine).
 
 ## [0.9.0] - 2026-12-18
 
