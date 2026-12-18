@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use super::{FORMAT_VERSION, SNAPSHOT_MAGIC, StorageError};
+use super::{SNAPSHOT_MAGIC, SNAPSHOT_VERSION, StorageError};
 use crate::model::NodeId;
 use crate::store::{MemoryStore, StoreState};
 
@@ -47,7 +47,7 @@ pub(crate) fn save_store(
     backups: usize,
 ) -> Result<(), StorageError> {
     write_snapshot(path, backups, |writer| {
-        encode(&FORMAT_VERSION, writer)?;
+        encode(&SNAPSHOT_VERSION, writer)?;
         encode(&saved_at, writer)?;
         encode(&store.next_id(), writer)?;
 
@@ -89,7 +89,7 @@ pub(crate) fn save_state(
     saved_at: i64,
 ) -> Result<(), StorageError> {
     write_payload(path, |writer| {
-        encode(&FORMAT_VERSION, writer)?;
+        encode(&SNAPSHOT_VERSION, writer)?;
         encode(&saved_at, writer)?;
         encode(&state.next_id, writer)?;
 
@@ -132,7 +132,7 @@ where
 
         let mut header = Vec::with_capacity(SNAPSHOT_HEADER_LEN as usize);
         header.extend_from_slice(SNAPSHOT_MAGIC);
-        header.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+        header.extend_from_slice(&SNAPSHOT_VERSION.to_le_bytes());
         header.extend_from_slice(&0u32.to_le_bytes());
         header.extend_from_slice(&0u64.to_le_bytes());
         writer.write_all(&header)?;
@@ -153,7 +153,7 @@ where
         file.seek(SeekFrom::Start(0))?;
         let mut header = Vec::with_capacity(SNAPSHOT_HEADER_LEN as usize);
         header.extend_from_slice(SNAPSHOT_MAGIC);
-        header.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+        header.extend_from_slice(&SNAPSHOT_VERSION.to_le_bytes());
         header.extend_from_slice(&crc.to_le_bytes());
         header.extend_from_slice(&len.to_le_bytes());
         file.write_all(&header)?;
@@ -216,11 +216,11 @@ pub(crate) fn load(path: &Path) -> Result<Option<SnapshotState>, StorageError> {
         return Err(StorageError::CorruptSnapshot("bad magic".to_string()));
     }
     let version = u16::from_le_bytes([header[8], header[9]]);
-    if version != FORMAT_VERSION {
+    if version != SNAPSHOT_VERSION {
         return Err(StorageError::UnsupportedVersion {
             kind: "snapshot",
             found: version,
-            supported: FORMAT_VERSION,
+            supported: SNAPSHOT_VERSION,
         });
     }
     let crc = u32::from_le_bytes(header[10..14].try_into().expect("4-byte crc"));
@@ -255,11 +255,11 @@ pub(crate) fn load(path: &Path) -> Result<Option<SnapshotState>, StorageError> {
             "checksum mismatch".to_string(),
         ));
     }
-    if state.format_version != FORMAT_VERSION {
+    if state.format_version != SNAPSHOT_VERSION {
         return Err(StorageError::UnsupportedVersion {
             kind: "snapshot payload",
             found: state.format_version,
-            supported: FORMAT_VERSION,
+            supported: SNAPSHOT_VERSION,
         });
     }
     Ok(Some(state))
@@ -378,6 +378,18 @@ mod tests {
     use super::*;
     use crate::contract::WriteInput;
     use crate::model::TtlTier;
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+        #[test]
+        fn arbitrary_bytes_never_panic_in_load(bytes in prop::collection::vec(any::<u8>(), 0..2048)) {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("snapshot.bin");
+            std::fs::write(&path, &bytes).unwrap();
+            let _ = load(&path);
+        }
+    }
 
     fn store() -> (MemoryStore, Vec<(NodeId, Vec<i8>)>) {
         let mut store = MemoryStore::new();
@@ -412,7 +424,7 @@ mod tests {
 
     fn expected(store: &MemoryStore, vectors: &[(NodeId, Vec<i8>)]) -> SnapshotState {
         SnapshotState {
-            format_version: FORMAT_VERSION,
+            format_version: SNAPSHOT_VERSION,
             saved_at: 1_000,
             store: store.export_state(),
             vectors: vectors.to_vec(),
@@ -524,6 +536,57 @@ mod tests {
 
         assert_eq!(load(&path).unwrap().unwrap().saved_at, 2);
         assert!(!backup_path(&path, 1).exists());
+    }
+
+    #[test]
+    fn stale_tmp_file_is_ignored_by_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("snapshot.bin");
+        let (store, vectors) = store();
+        save_store(&path, &store, &vectors, 1, 0).unwrap();
+
+        std::fs::write(dir.path().join("snapshot.bin.tmp"), b"garbage").unwrap();
+        assert_eq!(load(&path).unwrap().unwrap().saved_at, 1);
+    }
+
+    #[test]
+    fn rotated_backup_does_not_disturb_the_current_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("snapshot.bin");
+        let (store, vectors) = store();
+        save_store(&path, &store, &vectors, 1, 2).unwrap();
+        save_store(&path, &store, &vectors, 2, 2).unwrap();
+
+        // Crash window: backups rotated, the new snapshot not yet renamed in.
+        rotate_backups(&path, 2).unwrap();
+        assert_eq!(load(&path).unwrap().unwrap().saved_at, 2);
+        assert_eq!(load(&backup_path(&path, 1)).unwrap().unwrap().saved_at, 2);
+        assert_eq!(load(&backup_path(&path, 2)).unwrap().unwrap().saved_at, 1);
+    }
+
+    struct FailAfter {
+        remaining: usize,
+    }
+
+    impl Write for FailAfter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.remaining == 0 {
+                return Err(io::Error::new(io::ErrorKind::WriteZero, "disk full"));
+            }
+            let written = buf.len().min(self.remaining);
+            self.remaining -= written;
+            Ok(written)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn writer_errors_propagate_instead_of_being_swallowed() {
+        let mut writer = CrcWriter::new(FailAfter { remaining: 5 });
+        assert!(encode(&vec![0u8; 100], &mut writer).is_err());
     }
 
     #[test]

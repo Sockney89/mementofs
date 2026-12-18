@@ -1085,6 +1085,30 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_installed_without_wal_reset_replays_idempotently() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = StorageConfig::new(dir.path());
+        let (mut store, _) = PersistentStore::open(config.clone()).unwrap();
+        store.write(input("/projects/demo/a"), 1).unwrap();
+        store.write(input("/projects/demo/b"), 2).unwrap();
+
+        // Crash window: the snapshot was renamed into place, the WAL was not reset.
+        let state = store.store().export_state();
+        let vectors = store.vector_state();
+        crate::storage::snapshot::save_state(
+            &dir.path().join(crate::storage::SNAPSHOT_FILE),
+            &state,
+            &vectors,
+            3,
+        )
+        .unwrap();
+        drop(store);
+
+        let (store, _) = PersistentStore::open(config).unwrap();
+        assert_eq!(store.store().len(), 2);
+    }
+
+    #[test]
     fn wal_budget_forces_compaction_or_rejects() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = StorageConfig::new(dir.path());

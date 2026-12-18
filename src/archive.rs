@@ -311,6 +311,15 @@ mod tests {
     use crate::contract::WriteInput;
     use crate::model::TtlTier;
     use crate::store::MemoryStore;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn arbitrary_jsonl_never_panics(lines in prop::collection::vec(".{0,200}", 0..20)) {
+            let text = lines.join("\n");
+            let _ = import_jsonl(text.as_bytes());
+        }
+    }
 
     fn state() -> (StoreState, Vec<(NodeId, Vec<i8>)>) {
         let mut store = MemoryStore::new();

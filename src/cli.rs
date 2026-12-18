@@ -757,6 +757,7 @@ async fn ensure_daemon(endpoint: &Endpoint, data_dir: &Path) -> io::Result<IpcSt
     if let Ok(Ok(stream)) =
         tokio::time::timeout(Duration::from_millis(100), ipc::connect(endpoint)).await
     {
+        check_daemon_protocol(daemon::read_discovery(data_dir).as_ref())?;
         return Ok(stream);
     }
 
@@ -766,6 +767,7 @@ async fn ensure_daemon(endpoint: &Endpoint, data_dir: &Path) -> io::Result<IpcSt
         if let Ok(Ok(stream)) =
             tokio::time::timeout(Duration::from_millis(100), ipc::connect(endpoint)).await
         {
+            check_daemon_protocol(daemon::read_discovery(data_dir).as_ref())?;
             return Ok(stream);
         }
         if Instant::now() >= deadline {
@@ -775,6 +777,22 @@ async fn ensure_daemon(endpoint: &Endpoint, data_dir: &Path) -> io::Result<IpcSt
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
+}
+
+/// Refuse to speak to a daemon whose internal protocol differs.
+fn check_daemon_protocol(discovery: Option<&daemon::Discovery>) -> io::Result<()> {
+    let Some(discovery) = discovery else {
+        return Ok(());
+    };
+    if discovery.protocol != daemon::IPC_PROTOCOL_VERSION {
+        return Err(io::Error::other(format!(
+            "the running mementofs daemon speaks IPC protocol {} but this client expects {}; \
+             restart or upgrade the daemon",
+            discovery.protocol,
+            daemon::IPC_PROTOCOL_VERSION
+        )));
+    }
+    Ok(())
 }
 
 fn spawn_daemon(data_dir: &Path) -> io::Result<std::process::Child> {
@@ -1863,6 +1881,25 @@ mod tests {
             rest = &after[end + 1..];
         }
         links
+    }
+
+    #[test]
+    fn ipc_protocol_mismatch_is_rejected() {
+        let discovery = crate::daemon::Discovery {
+            app: "mementofs".to_string(),
+            version: "0.0.0".to_string(),
+            protocol: crate::daemon::IPC_PROTOCOL_VERSION + 1,
+            pid: 1,
+            endpoint: "pipe:test".to_string(),
+            started_at: 0,
+        };
+        assert!(check_daemon_protocol(Some(&discovery)).is_err());
+        let compatible = crate::daemon::Discovery {
+            protocol: crate::daemon::IPC_PROTOCOL_VERSION,
+            ..discovery
+        };
+        assert!(check_daemon_protocol(Some(&compatible)).is_ok());
+        assert!(check_daemon_protocol(None).is_ok());
     }
 
     #[test]

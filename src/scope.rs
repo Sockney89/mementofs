@@ -163,4 +163,20 @@ mod tests {
         let root = Scope::parse("/").unwrap();
         assert_eq!(root.resolve_prefix(Some("/projects")).unwrap(), "/projects");
     }
+
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn arbitrary_scopes_never_panic(value in ".{0,200}") {
+            let _ = Scope::parse(&value);
+        }
+
+        #[test]
+        fn parsed_scopes_contain_themselves(value in "/[a-z0-9/_-]{0,120}") {
+            if let Ok(scope) = Scope::parse(&value) {
+                prop_assert!(scope.contains(scope.as_str()));
+            }
+        }
+    }
 }

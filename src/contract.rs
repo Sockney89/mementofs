@@ -576,4 +576,38 @@ mod tests {
         assert_eq!(json["code"], "ERR_INVALID_PATH");
         assert_eq!(json["field"], "path");
     }
+
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn arbitrary_writes_never_panic(
+            path in ".{0,200}",
+            title in ".{0,120}",
+            summary in ".{0,160}",
+            body in ".{0,1500}",
+            tags in prop::collection::vec(".{0,40}", 0..10),
+            importance in prop::option::of(any::<f32>()),
+            ttl in prop::option::of(0u8..4),
+        ) {
+            let ttl = ttl.map(|index| match index {
+                0 => TtlTier::Ephemeral,
+                1 => TtlTier::Sprint,
+                2 => TtlTier::Architectural,
+                _ => TtlTier::Permanent,
+            });
+            let input = WriteInput {
+                path,
+                title,
+                summary,
+                body,
+                tags,
+                ttl_tier: ttl,
+                importance,
+                links: Vec::new(),
+                supersedes_path: None,
+            };
+            let _ = validate(&input);
+        }
+    }
 }

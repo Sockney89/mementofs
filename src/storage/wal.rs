@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use super::{FORMAT_VERSION, StorageError, WAL_MAGIC, checksum};
+use super::{StorageError, WAL_MAGIC, WAL_VERSION, checksum};
 use crate::model::{EdgeRelation, MemoryNode, NodeId};
 
 /// Header length: 8-byte magic + 2-byte version.
@@ -199,7 +199,7 @@ impl WalWriter {
         file.set_len(0)?;
         file.seek(SeekFrom::Start(0))?;
         file.write_all(WAL_MAGIC)?;
-        file.write_all(&FORMAT_VERSION.to_le_bytes())?;
+        file.write_all(&WAL_VERSION.to_le_bytes())?;
         file.sync_data()?;
         self.bytes = WAL_HEADER_LEN;
         self.records = 0;
@@ -235,7 +235,7 @@ impl WalWriter {
             source.seek(SeekFrom::Start(offset))?;
             let mut target = BufWriter::new(File::create(&tmp)?);
             target.write_all(WAL_MAGIC)?;
-            target.write_all(&FORMAT_VERSION.to_le_bytes())?;
+            target.write_all(&WAL_VERSION.to_le_bytes())?;
             io::copy(&mut source, &mut target)?;
             target.flush()?;
             target.get_ref().sync_all()?;
@@ -334,7 +334,7 @@ pub fn replay(path: &Path) -> Result<WalReplay, StorageError> {
 fn initialize(path: &Path) -> Result<(), StorageError> {
     let mut file = File::create(path)?;
     file.write_all(WAL_MAGIC)?;
-    file.write_all(&FORMAT_VERSION.to_le_bytes())?;
+    file.write_all(&WAL_VERSION.to_le_bytes())?;
     file.sync_all()?;
     Ok(())
 }
@@ -354,11 +354,11 @@ fn validate_header(path: &Path) -> Result<(), StorageError> {
         });
     }
     let version = u16::from_le_bytes([header[8], header[9]]);
-    if version != FORMAT_VERSION {
+    if version != WAL_VERSION {
         return Err(StorageError::UnsupportedVersion {
             kind: "wal",
             found: version,
-            supported: FORMAT_VERSION,
+            supported: WAL_VERSION,
         });
     }
     Ok(())
@@ -368,6 +368,18 @@ fn validate_header(path: &Path) -> Result<(), StorageError> {
 mod tests {
     use super::*;
     use crate::model::TtlTier;
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+        #[test]
+        fn arbitrary_bytes_never_panic_in_replay(bytes in prop::collection::vec(any::<u8>(), 0..2048)) {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("wal.log");
+            std::fs::write(&path, &bytes).unwrap();
+            let _ = replay(&path);
+        }
+    }
 
     fn node(id: NodeId, path: &str) -> MemoryNode {
         MemoryNode {

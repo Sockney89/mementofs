@@ -13,8 +13,10 @@ pub use wal::{SyncPolicy, WalRecord};
 pub(crate) const WAL_MAGIC: &[u8; 8] = b"MEMFSWAL";
 /// Preamble written at the start of `snapshot.bin`.
 pub(crate) const SNAPSHOT_MAGIC: &[u8; 8] = b"MEMFSNAP";
-/// On-disk format version for both files.
-pub(crate) const FORMAT_VERSION: u16 = 2;
+/// On-disk WAL format version.
+pub(crate) const WAL_VERSION: u16 = 2;
+/// On-disk snapshot format version.
+pub(crate) const SNAPSHOT_VERSION: u16 = 2;
 
 pub(crate) const WAL_FILE: &str = "wal.log";
 pub(crate) const SNAPSHOT_FILE: &str = "snapshot.bin";

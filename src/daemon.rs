@@ -28,6 +28,9 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 const DISCOVERY_FILE: &str = "daemon.json";
 const LOCK_FILE: &str = "LOCK";
 
+/// Version of the internal bridge/daemon IPC protocol.
+pub const IPC_PROTOCOL_VERSION: u16 = 1;
+
 /// Metadata for clients that want to discover the daemon without running it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Discovery {
@@ -145,7 +148,7 @@ pub async fn run(
         &Discovery {
             app: "mementofs".to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),
-            protocol: 1,
+            protocol: IPC_PROTOCOL_VERSION,
             pid: std::process::id(),
             endpoint: endpoint.describe(),
             started_at: crate::unix_now(),
@@ -613,7 +616,7 @@ mod tests {
         let discovery = Discovery {
             app: "mementofs".to_string(),
             version: "0.1.0".to_string(),
-            protocol: 1,
+            protocol: IPC_PROTOCOL_VERSION,
             pid: 42,
             endpoint: "unix:/tmp/x.sock".to_string(),
             started_at: 7,
@@ -654,7 +657,7 @@ mod tests {
             &Discovery {
                 app: "mementofs".to_string(),
                 version: "0.1.0".to_string(),
-                protocol: 1,
+                protocol: IPC_PROTOCOL_VERSION,
                 pid: 999_999,
                 endpoint: "pipe:\\\\.\\pipe\\mementofs-does-not-exist".to_string(),
                 started_at: 1,
