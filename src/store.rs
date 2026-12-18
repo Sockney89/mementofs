@@ -639,18 +639,48 @@ impl MemoryStore {
 
     /// Rebuild a store from authoritative state.
     pub(crate) fn from_state(state: StoreState) -> Self {
+        let profiling = std::env::var("MEMENTOFS_PROFILE_OPEN").ok().as_deref() == Some("1");
+        let total_start = std::time::Instant::now();
+        let node_count = state.nodes.len();
+        let edge_count = state.edges.len();
+        let pending_count = state.pending.len();
+
+        let stage = std::time::Instant::now();
         let mut store = Self {
             next_id: state.next_id,
+            nodes: HashMap::with_capacity(node_count),
+            outbound: HashMap::with_capacity(edge_count.min(node_count.max(1))),
+            inbound: HashMap::with_capacity(edge_count.min(node_count.max(1))),
+            unresolved: HashMap::with_capacity(pending_count),
             ..Self::default()
         };
         for node in state.nodes {
             store.paths.insert(node.path.clone(), node.id);
-            for tag in &node.tags {
-                store.tags.entry(tag.clone()).or_default().insert(node.id);
-            }
             store.next_id = store.next_id.max(node.id.saturating_add(1));
             store.nodes.insert(node.id, node);
         }
+        let nodes_elapsed = stage.elapsed();
+
+        // Bulk tag bitmaps: one sorted insert per tag instead of one per node.
+        let stage = std::time::Instant::now();
+        let mut tag_ids: HashMap<String, Vec<NodeId>> = HashMap::new();
+        for node in store.nodes.values() {
+            for tag in &node.tags {
+                tag_ids.entry(tag.clone()).or_default().push(node.id);
+            }
+        }
+        store.tags = HashMap::with_capacity(tag_ids.len());
+        for (tag, mut ids) in tag_ids {
+            ids.sort_unstable();
+            ids.dedup();
+            store.tags.insert(
+                tag,
+                RoaringBitmap::from_sorted_iter(ids).expect("sorted, deduplicated node ids"),
+            );
+        }
+        let tags_elapsed = stage.elapsed();
+
+        let stage = std::time::Instant::now();
         for edge in state.edges {
             store
                 .outbound
@@ -670,6 +700,9 @@ impl MemoryStore {
                     relation: edge.relation,
                 });
         }
+        let edges_elapsed = stage.elapsed();
+
+        let stage = std::time::Instant::now();
         for pending in state.pending {
             store
                 .unresolved
@@ -681,10 +714,22 @@ impl MemoryStore {
                     origin: pending.origin,
                 });
         }
+        let pending_elapsed = stage.elapsed();
 
+        let stage = std::time::Instant::now();
         let mut registry = RegistryIndex::default();
         registry.rebuild_sorted(store.paths.values().filter_map(|id| store.nodes.get(id)));
         store.registry = registry;
+        let registry_elapsed = stage.elapsed();
+
+        if profiling {
+            eprintln!(
+                "mementofs from_state profile: nodes={nodes_elapsed:?} tags={tags_elapsed:?} \
+                 edges={edges_elapsed:?} pending={pending_elapsed:?} registry={registry_elapsed:?} \
+                 total={:?}",
+                total_start.elapsed()
+            );
+        }
         store
     }
 
