@@ -5,6 +5,23 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project adheres to [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- TOML configuration (`mementofs.toml` or `--config FILE`) covering daemon and
+  embedder settings, with `mementofs config [--json]` to inspect the effective
+  values and their sources.
+- Build-provenance attestations for release archives, `cargo-deny` supply-chain
+  checks, Dependabot, and issue/pull-request templates.
+- Security policy, threat model, install guide, user guide and FAQ/comparison.
+- Prepared Scoop and Homebrew manifests and the winget submission procedure.
+
+### Changed
+
+- Declared MSRV is Rust 1.90, required by `roaring`/`fearless_simd`
+  (`local-embed` needs 1.88).
+
 ## [0.11.0] - 2026-12-18
 
 ### Added
@@ -38,8 +55,6 @@ and the project adheres to [Semantic Versioning](https://semver.org/).
 - Documentation now states that pre-1.0 on-disk formats are migrated with
   `export`/`import`, not read directly; code still accepts exactly its own
   version and rejects others cleanly.
-- Declared MSRV is Rust 1.90, required by `roaring`/`fearless_simd`
-  (`local-embed` needs 1.88).
 
 ## [0.10.0] - 2026-12-18
 

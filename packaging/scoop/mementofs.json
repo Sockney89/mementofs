@@ -1,0 +1,18 @@
+{
+  "$schema": "https://raw.githubusercontent.com/ScoopInstaller/Scoop/master/schema.json",
+  "version": "0.11.0",
+  "description": "Local-only memory graph for AI coding agents, exposed over MCP",
+  "homepage": "https://github.com/Sockney89/mementofs",
+  "license": "MIT|Apache-2.0",
+  "architecture": {
+    "64bit": {
+      "url": "https://github.com/Sockney89/mementofs/releases/download/v0.11.0/mementofs-v0.11.0-x86_64-pc-windows-msvc.zip",
+      "hash": "602fe800270c3bedd3985c10f9970a1973b29f5dc85eed23564b72f9095205d3",
+      "extract_dir": "mementofs-v0.11.0-x86_64-pc-windows-msvc"
+    }
+  },
+  "bin": "mementofs.exe",
+  "checkver": {
+    "github": "https://github.com/Sockney89/mementofs"
+  }
+}

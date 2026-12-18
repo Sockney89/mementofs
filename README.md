@@ -87,6 +87,7 @@ Global flags (also available as `MEMENTOFS_*` environment variables):
 
 ```text
 --data-dir DIR     data directory
+--config FILE      configuration file (default: <data-dir>/mementofs.toml)
 --scope PATH       contain the session to a virtual path prefix
 --read-only        reject every mutating tool
 --max-writes N     allow N successful mutations per session
@@ -106,6 +107,7 @@ mementofs init
 mementofs completions <shell>
 mementofs service install [--dry-run] | uninstall | restart | status
 mementofs status [--json]
+mementofs config [--json]
 mementofs logs [--lines N] [--follow]
 mementofs stats [--prefix PATH] [--json]
 mementofs duplicates [--prefix PATH] [--threshold F] [--clusters] [--json]
@@ -268,17 +270,23 @@ cargo check --features local-embed     # optional semantic backend
 ## Documentation
 
 - [`MEMENTOFS_SPEC.md`](MEMENTOFS_SPEC.md) -- technical specification (source of truth for the design)
-- [`CHANGELOG.md`](CHANGELOG.md) -- release history
-- [`BENCHMARKS.md`](BENCHMARKS.md) -- benchmark methodology and results
-- [`docs/troubleshooting.md`](docs/troubleshooting.md) -- recovery and diagnostics
+- [`docs/install.md`](docs/install.md) -- installing, verifying and packaging
+- [`docs/user-guide.md`](docs/user-guide.md) -- practical walkthrough
+- [`docs/faq.md`](docs/faq.md) -- common questions and comparison
 - [`docs/stability.md`](docs/stability.md) -- what 1.0 keeps stable
 - [`docs/storage-format.md`](docs/storage-format.md) -- on-disk and archive formats
 - [`docs/upgrade.md`](docs/upgrade.md) -- upgrading, downgrading and the drill record
 - [`docs/errors.md`](docs/errors.md) -- error-code catalog
+- [`docs/threat-model.md`](docs/threat-model.md) -- what is and is not defended
+- [`SECURITY.md`](SECURITY.md) -- reporting a vulnerability
+- [`CONTRIBUTING.md`](CONTRIBUTING.md) -- development and pull requests
+- [`docs/troubleshooting.md`](docs/troubleshooting.md) -- recovery and diagnostics
 - [`docs/lifecycle.md`](docs/lifecycle.md) -- memory hygiene and retention
 - [`docs/provenance.md`](docs/provenance.md) -- provenance design note for a future format v3
 - [`docs/scale-decision.md`](docs/scale-decision.md) -- 1M-node measurements and next steps
 - [`docs/dogfood.md`](docs/dogfood.md) -- OpenCode dogfood notes
+- [`CHANGELOG.md`](CHANGELOG.md) -- release history
+- [`BENCHMARKS.md`](BENCHMARKS.md) -- benchmark methodology and results
 
 ## License
 
