@@ -225,17 +225,17 @@ impl PersistentStore {
 
         let stage = std::time::Instant::now();
         let snapshot = snapshot::load(&snapshot_path)?;
+        let snapshot_loaded = snapshot.is_some();
         let snapshot_load = stage.elapsed();
 
         let stage = std::time::Instant::now();
-        let mut store = snapshot
-            .as_ref()
-            .map(|state| MemoryStore::from_state(state.store.clone()))
-            .unwrap_or_default();
         let mut vectors: HashMap<NodeId, Vec<i8>> = snapshot
             .as_ref()
             .map(|state| state.vectors.iter().cloned().collect())
             .unwrap_or_default();
+        // Take ownership of the state instead of cloning 1M nodes.
+        let state = snapshot.map(|state| state.store).unwrap_or_default();
+        let mut store = MemoryStore::from_state(state);
         let from_state = stage.elapsed();
 
         let stage = std::time::Instant::now();
@@ -272,7 +272,7 @@ impl PersistentStore {
 
         let wal = WalWriter::open(&wal_path)?;
         let report = RecoveryReport {
-            snapshot_loaded: snapshot.is_some(),
+            snapshot_loaded,
             records_replayed: replay.records.len() as u64,
             bytes_truncated: replay.bytes_truncated(),
             wal_bytes: wal.bytes(),
@@ -853,10 +853,9 @@ pub(crate) struct RecoveredStore {
 /// Load the snapshot and replay the WAL without truncating or writing anything.
 pub(crate) fn recover_in_memory(data_dir: &Path) -> Result<RecoveredStore, StorageError> {
     let snapshot = snapshot::load(&data_dir.join(SNAPSHOT_FILE))?;
-    let mut store = snapshot
-        .as_ref()
-        .map(|state| MemoryStore::from_state(state.store.clone()))
-        .unwrap_or_default();
+    // Take ownership instead of cloning the whole state.
+    let state = snapshot.map(|state| state.store).unwrap_or_default();
+    let mut store = MemoryStore::from_state(state);
     let replay = wal::replay(&data_dir.join(WAL_FILE))?;
     for record in &replay.records {
         apply_record(&mut store, record);
