@@ -1,7 +1,11 @@
 //! The durable facade: one `MemoryStore` backed by a WAL and periodic snapshots.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use serde::Serialize;
 
 use crate::contract::{WriteInput, validate};
 use crate::index::registry::Overview;
@@ -39,6 +43,12 @@ pub struct StorageConfig {
     /// Compact inline after mutations (library/standalone). The daemon turns
     /// this off and compacts in the background instead.
     pub auto_compact: bool,
+    /// Open with an empty lexical index that the daemon builds in the
+    /// background (search returns a warming error until it is ready).
+    pub lazy_search: bool,
+    /// Only defer the index build for stores at least this large; small stores
+    /// build eagerly so first-use latency stays trivial.
+    pub lazy_search_threshold: usize,
 }
 
 impl StorageConfig {
@@ -54,6 +64,8 @@ impl StorageConfig {
             max_nodes: None,
             max_wal_bytes: None,
             auto_compact: true,
+            lazy_search: false,
+            lazy_search_threshold: 10_000,
         }
     }
 }
@@ -100,6 +112,37 @@ impl CompactionJob {
     }
 }
 
+/// Search-index availability during lazy warm-up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IndexState {
+    /// Not built yet.
+    Cold,
+    /// A background build is in flight.
+    Building,
+    /// Search is available.
+    Ready,
+}
+
+/// Frozen node data for one background lexical-index build.
+pub struct IndexBuildJob {
+    nodes: Vec<MemoryNode>,
+    cancel: Arc<AtomicBool>,
+    generation: u64,
+}
+
+impl IndexBuildJob {
+    /// Build the index. Slow: call outside the store lock.
+    pub fn build(&self) -> Option<crate::index::bm25::Bm25Index> {
+        crate::index::bm25::build_from_nodes(&self.nodes, &self.cancel)
+    }
+
+    /// Cancellation flag shared with the store.
+    pub fn cancel_handle(&self) -> Arc<AtomicBool> {
+        self.cancel.clone()
+    }
+}
+
 /// A failed persistent operation.
 #[derive(Debug, thiserror::Error)]
 pub enum PersistentError {
@@ -139,6 +182,14 @@ pub struct PersistentStore {
     compacting: bool,
     /// Incremented on every installed snapshot; stale compaction jobs are discarded.
     snapshot_generation: u64,
+    /// Lexical index availability for lazy warm-up.
+    index_state: IndexState,
+    /// Nodes changed while the index was building.
+    dirty_nodes: HashSet<NodeId>,
+    /// Incremented whenever the index is replaced or a build is cancelled.
+    index_generation: u64,
+    /// Cancellation flag of the in-flight index build.
+    index_cancel: Option<Arc<AtomicBool>>,
 }
 
 impl PersistentStore {
@@ -200,8 +251,14 @@ impl PersistentStore {
         let wal_replay = stage.elapsed();
 
         let stage = std::time::Instant::now();
+        let lazy_search = config.lazy_search && store.len() >= config.lazy_search_threshold;
         let mut search = SearchEngine::new(embedder);
-        search.rebuild(&store, vectors.into_iter().collect());
+        if lazy_search {
+            // Vectors load now; the lexical index is built in the background.
+            search.set_vectors(vectors.into_iter().collect());
+        } else {
+            search.rebuild(&store, vectors.into_iter().collect());
+        }
         let search_rebuild = stage.elapsed();
 
         if profiling {
@@ -233,6 +290,14 @@ impl PersistentStore {
                 poisoned: None,
                 compacting: false,
                 snapshot_generation: 0,
+                index_state: if lazy_search {
+                    IndexState::Cold
+                } else {
+                    IndexState::Ready
+                },
+                dirty_nodes: HashSet::new(),
+                index_generation: 0,
+                index_cancel: None,
             },
             report,
         ))
@@ -295,8 +360,75 @@ impl PersistentStore {
     }
 
     /// Hybrid search over the durable store.
+    ///
+    /// Returns [`SearchError::Warming`] until the lazy index is ready.
     pub fn search(&self, query: &SearchQuery, now: i64) -> Result<Vec<SearchHit>, SearchError> {
+        if self.index_state != IndexState::Ready {
+            return Err(SearchError::Warming);
+        }
         self.search.search(&self.store, query, now)
+    }
+
+    /// Current lexical-index availability.
+    pub fn index_state(&self) -> IndexState {
+        self.index_state
+    }
+
+    /// Freeze the current nodes for a background index build (single flight).
+    pub fn prepare_index_build(&mut self) -> Option<IndexBuildJob> {
+        if self.index_state != IndexState::Cold || self.poisoned.is_some() {
+            return None;
+        }
+        self.index_state = IndexState::Building;
+        self.dirty_nodes.clear();
+        self.index_generation += 1;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.index_cancel = Some(cancel.clone());
+        Some(IndexBuildJob {
+            nodes: self.store.iter_nodes().cloned().collect(),
+            cancel,
+            generation: self.index_generation,
+        })
+    }
+
+    /// Swap in a finished index and replay changes made during the build.
+    pub fn finish_index_build(
+        &mut self,
+        job: IndexBuildJob,
+        built: Option<crate::index::bm25::Bm25Index>,
+    ) {
+        if job.generation != self.index_generation {
+            return;
+        }
+        self.index_cancel = None;
+        let Some(mut index) = built else {
+            self.index_state = IndexState::Cold;
+            return;
+        };
+        let dirty = std::mem::take(&mut self.dirty_nodes);
+        for id in dirty {
+            match self.store.node_by_id(id) {
+                Some(node) => index.upsert(node),
+                None => index.remove(id),
+            }
+        }
+        self.search.replace_bm25(index);
+        self.index_state = IndexState::Ready;
+    }
+
+    /// Signal an in-flight index build to stop and discard its result.
+    pub fn cancel_index_build(&mut self) {
+        if let Some(cancel) = self.index_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.index_generation += 1;
+        self.index_state = IndexState::Cold;
+    }
+
+    fn mark_index_dirty(&mut self, id: NodeId) {
+        if self.index_state != IndexState::Ready {
+            self.dirty_nodes.insert(id);
+        }
     }
 
     /// Layer 1 overview with lazy expiry eviction.
@@ -330,6 +462,10 @@ impl PersistentStore {
         self.pending_touches.clear();
         self.store = MemoryStore::from_state(state);
         self.search.rebuild(&self.store, vectors);
+        self.index_generation += 1;
+        self.index_cancel = None;
+        self.index_state = IndexState::Ready;
+        self.dirty_nodes.clear();
         self.snapshot(now)?;
         Ok(())
     }
@@ -393,6 +529,12 @@ impl PersistentStore {
         }
 
         self.append(WalFrame::new(records))?;
+        self.mark_index_dirty(receipt.node_id);
+        if let Some(old_path) = &receipt.superseded {
+            if let Some(old_id) = self.store.node(old_path).map(|node| node.id) {
+                self.mark_index_dirty(old_id);
+            }
+        }
         if self.config.auto_compact {
             self.maybe_compact(now)?;
         }
@@ -493,6 +635,7 @@ impl PersistentStore {
         self.flush_touches()?;
         self.store.forget(path)?;
         self.search.remove(id);
+        self.mark_index_dirty(id);
         self.append(WalFrame::new(vec![WalRecord::DeleteNode {
             id,
             timestamp: now,
@@ -883,6 +1026,63 @@ mod tests {
         drop(store);
         let (store, _) = PersistentStore::open(config).unwrap();
         assert_eq!(store.store().len(), 2);
+    }
+
+    #[test]
+    fn lazy_index_warm_up_catches_up_with_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = StorageConfig::new(dir.path());
+        config.lazy_search = true;
+        config.lazy_search_threshold = 0;
+        let (mut store, _) = PersistentStore::open(config).unwrap();
+        assert_eq!(store.index_state(), IndexState::Cold);
+
+        store.write(input("/projects/demo/a"), 1).unwrap();
+        store.write(input("/projects/demo/b"), 2).unwrap();
+        assert!(matches!(
+            store.search(&SearchQuery::new("demo"), 3),
+            Err(SearchError::Warming)
+        ));
+
+        let job = store.prepare_index_build().expect("build job");
+        // Changes while the build is running must be replayed afterwards.
+        store.write(input("/projects/demo/c"), 4).unwrap();
+        store.forget("/projects/demo/b", 5).unwrap();
+
+        let built = job.build().expect("index built");
+        store.finish_index_build(job, Some(built));
+        assert_eq!(store.index_state(), IndexState::Ready);
+
+        let paths: Vec<String> = store
+            .search(&SearchQuery::new("demo"), 6)
+            .unwrap()
+            .into_iter()
+            .map(|hit| hit.path)
+            .collect();
+        assert!(paths.contains(&"/projects/demo/a".to_string()));
+        assert!(paths.contains(&"/projects/demo/c".to_string()));
+        assert!(!paths.contains(&"/projects/demo/b".to_string()));
+    }
+
+    #[test]
+    fn cancelled_index_build_is_discarded() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = StorageConfig::new(dir.path());
+        config.lazy_search = true;
+        config.lazy_search_threshold = 0;
+        let (mut store, _) = PersistentStore::open(config).unwrap();
+        store.write(input("/projects/demo/a"), 1).unwrap();
+        let job = store.prepare_index_build().expect("build job");
+        store.cancel_index_build();
+
+        let built = job.build();
+        assert!(built.is_none(), "cancelled builds stop early");
+        store.finish_index_build(job, built);
+        assert_eq!(store.index_state(), IndexState::Cold);
+        assert!(matches!(
+            store.search(&SearchQuery::new("demo"), 2),
+            Err(SearchError::Warming)
+        ));
     }
 
     #[test]

@@ -73,11 +73,13 @@ pub struct SearchHit {
     pub score: SearchScore,
 }
 
-/// Search failure: only query embedding can fail.
+/// Search failure: query embedding or a warming index.
 #[derive(Debug, thiserror::Error)]
 pub enum SearchError {
     #[error(transparent)]
     Embed(#[from] EmbedError),
+    #[error("the search index is still warming up; retry shortly")]
+    Warming,
 }
 
 /// Owns the lexical index, the vector index and (optionally) an embedder.
@@ -121,6 +123,16 @@ impl SearchEngine {
             Some(embedder) => Ok(Some(quantize(&embedder.embed(text)?))),
             None => Ok(None),
         }
+    }
+
+    /// Load persisted vectors without rebuilding the lexical index.
+    pub fn set_vectors(&mut self, vectors: Vec<(NodeId, Vec<i8>)>) {
+        self.vectors = VectorIndex::from_state(vectors);
+    }
+
+    /// Swap in a rebuilt lexical index (lazy warm-up).
+    pub fn replace_bm25(&mut self, index: Bm25Index) {
+        self.bm25 = index;
     }
 
     /// Rebuild the lexical index from the store and load persisted vectors.

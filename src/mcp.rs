@@ -333,9 +333,11 @@ fn call_tool(
             query.path_prefix = resolve_prefix(scope, query.path_prefix.as_deref())?;
             let guard = store.lock();
             let hits = guard.search(&query, now).map_err(|error| {
-                ToolFailure::Tool(
-                    json!({ "code": "ERR_SEARCH", "message": error.to_string() }).to_string(),
-                )
+                let code = match error {
+                    crate::index::search::SearchError::Warming => "ERR_INDEX_WARMING",
+                    _ => "ERR_SEARCH",
+                };
+                ToolFailure::Tool(json!({ "code": code, "message": error.to_string() }).to_string())
             })?;
             Ok(to_json(&hits))
         }

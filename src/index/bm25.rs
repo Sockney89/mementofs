@@ -353,6 +353,39 @@ fn index_document(
     (doc, lens)
 }
 
+/// Build a sharded index from an owned node slice, honouring cancellation.
+pub(crate) fn build_from_nodes(
+    nodes: &[MemoryNode],
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Option<Bm25Index> {
+    use rayon::prelude::*;
+    use std::sync::atomic::Ordering;
+
+    let shard_count = rayon::current_num_threads().max(1);
+    let mut buckets: Vec<Vec<&MemoryNode>> = vec![Vec::new(); shard_count];
+    let mut max_id = 0;
+    for node in nodes {
+        buckets[node.id as usize % shard_count].push(node);
+        max_id = max_id.max(node.id);
+    }
+
+    let built: Vec<Option<ShardBuild>> = buckets
+        .into_par_iter()
+        .map(|bucket| {
+            if cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            Some(build_shard(&bucket))
+        })
+        .collect();
+
+    let mut shards = Vec::with_capacity(built.len());
+    for build in built {
+        shards.push(build?);
+    }
+    Some(Bm25Index::from_shards(shards, max_id))
+}
+
 /// Build one shard's postings and document stats (runs in a rayon task).
 pub(crate) fn build_shard(nodes: &[&MemoryNode]) -> ShardBuild {
     let mut shard = Bm25Shard::default();

@@ -123,6 +123,8 @@ pub async fn run(
     let mut config = StorageConfig::new(&data_dir);
     // The daemon compacts in the background instead of inside requests.
     config.auto_compact = false;
+    // And builds the lexical index in the background so startup stays fast.
+    config.lazy_search = true;
     let (store, report) = match embedder {
         Some(embedder) => PersistentStore::open_with_embedder(config, embedder)?,
         None => PersistentStore::open(config)?,
@@ -137,6 +139,7 @@ pub async fn run(
 
     let shared: SharedStore = Arc::new(Mutex::new(store));
     let shutdown = Arc::new(Notify::new());
+    spawn_index_build_if_needed(&shared);
     write_discovery(
         &data_dir,
         &Discovery {
@@ -181,6 +184,7 @@ pub async fn run(
     drop(listener);
     {
         let mut store = shared.lock();
+        store.cancel_index_build();
         if let Err(error) = store.snapshot(crate::unix_now()) {
             logging::log(format!("mementofs daemon: final snapshot failed: {error}"));
         }
@@ -416,6 +420,7 @@ where
                                 "namespace": namespace,
                                 "wal_bytes": store.wal_bytes(),
                                 "poisoned": store.is_poisoned(),
+                                "index_state": store.index_state(),
                             }
                         })
                     };
@@ -540,6 +545,19 @@ fn audit_paths(tool: &str, arguments: &Value) -> Vec<String> {
         _ => {}
     }
     paths
+}
+
+/// Kick off the background lexical-index build when the store opened lazily.
+fn spawn_index_build_if_needed(shared: &SharedStore) {
+    let job = { shared.lock().prepare_index_build() };
+    let Some(job) = job else {
+        return;
+    };
+    let shared = shared.clone();
+    tokio::task::spawn_blocking(move || {
+        let built = job.build();
+        shared.lock().finish_index_build(job, built);
+    });
 }
 
 /// Kick off a background compaction when thresholds are crossed.
