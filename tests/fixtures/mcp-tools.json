@@ -1,0 +1,229 @@
+[
+  {
+    "description": "Layer 1 discovery: virtual directory tree with node counts, latest update and top tags. Does not read bodies.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "max_tags": {
+          "description": "Maximum tags in the tag cloud (default 30).",
+          "maximum": 100,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "path_prefix": {
+          "description": "Restrict the view to a virtual path namespace.",
+          "maxLength": 160,
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "name": "memento_overview"
+  },
+  {
+    "description": "Layer 2 hybrid search returning ranked node headers and one-line summaries only, never bodies.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "include_superseded": {
+          "type": "boolean"
+        },
+        "limit": {
+          "maximum": 25,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "min_importance": {
+          "maximum": 1,
+          "minimum": 0,
+          "type": "number"
+        },
+        "path_prefix": {
+          "maxLength": 160,
+          "type": "string"
+        },
+        "query": {
+          "type": "string"
+        },
+        "tags_all": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "tags_any": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "name": "memento_search"
+  },
+  {
+    "description": "Read 1 to 5 atomic memory bodies with hydrated outbound and inbound Information Scent links.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "paths": {
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 5,
+          "minItems": 1,
+          "type": "array"
+        }
+      },
+      "required": [
+        "paths"
+      ],
+      "type": "object"
+    },
+    "name": "memento_read"
+  },
+  {
+    "description": "Contract-validated upsert of one atomic memory (max 1200 characters) with tags, TTL tier and optional links.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "body": {
+          "maxLength": 1200,
+          "minLength": 1,
+          "type": "string"
+        },
+        "importance": {
+          "maximum": 1,
+          "minimum": 0,
+          "type": "number"
+        },
+        "links": {
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "relation": {
+                "enum": [
+                  "relates_to",
+                  "depends_on",
+                  "implements",
+                  "calls",
+                  "supersedes"
+                ],
+                "type": "string"
+              },
+              "target_path": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "target_path",
+              "relation"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "path": {
+          "description": "e.g. /projects/<repo>/<topic>/<slug>",
+          "maxLength": 160,
+          "type": "string"
+        },
+        "summary": {
+          "maxLength": 120,
+          "minLength": 20,
+          "type": "string"
+        },
+        "supersedes_path": {
+          "type": "string"
+        },
+        "tags": {
+          "items": {
+            "maxLength": 32,
+            "type": "string"
+          },
+          "maxItems": 8,
+          "minItems": 2,
+          "type": "array"
+        },
+        "title": {
+          "maxLength": 80,
+          "minLength": 3,
+          "type": "string"
+        },
+        "ttl_tier": {
+          "enum": [
+            "ephemeral",
+            "sprint",
+            "architectural",
+            "permanent"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "title",
+        "summary",
+        "body",
+        "tags",
+        "ttl_tier"
+      ],
+      "type": "object"
+    },
+    "name": "memento_write"
+  },
+  {
+    "description": "Add or remove a typed graph edge between two existing virtual paths without rewriting bodies.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "relation": {
+          "enum": [
+            "relates_to",
+            "depends_on",
+            "implements",
+            "calls",
+            "supersedes"
+          ],
+          "type": "string"
+        },
+        "remove": {
+          "type": "boolean"
+        },
+        "source_path": {
+          "type": "string"
+        },
+        "target_path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "source_path",
+        "target_path",
+        "relation"
+      ],
+      "type": "object"
+    },
+    "name": "memento_link"
+  },
+  {
+    "description": "Delete an obsolete or scratch memory by virtual path.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
+    "name": "memento_forget"
+  }
+]
