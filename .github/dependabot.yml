@@ -8,6 +8,9 @@ updates:
     groups:
       cargo:
         patterns: ["*"]
+    ignore:
+      # fastembed 7.x breaks tokenizers feature resolution; revisit with the ONNX backend.
+      - dependency-name: fastembed
 
   - package-ecosystem: github-actions
     directory: "/"
@@ -16,3 +19,6 @@ updates:
     groups:
       actions:
         patterns: ["*"]
+    ignore:
+      # This ref is the Rust toolchain to install, not an action version.
+      - dependency-name: dtolnay/rust-toolchain
