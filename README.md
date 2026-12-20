@@ -1,5 +1,7 @@
 # MementoFS
 
+[![M8ven Score](https://m8ven.ai/badge/mcp/sockney89/mementofs-7huzjh?v=458a0be7a492a88092895d26096bc6ba)](https://m8ven.ai/mcp/sockney89/mementofs-7huzjh?s=readme)
+
 Local-only memory for AI coding agents: a virtual filesystem of atomic notes, a graph over them, and an MCP server. Written in Rust.
 
 MementoFS gives agents shared, cross-project long-term memory without a cloud database. Notes live at POSIX-like virtual paths, discovery uses a compact directory/tag registry, and search returns ranked headers instead of whole repositories. Everything runs on one machine under one user account.

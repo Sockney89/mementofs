@@ -574,6 +574,12 @@ pub fn tool_definitions() -> Value {
         {
             "name": "memento_overview",
             "description": "Layer 1 discovery: virtual directory tree with node counts, latest update and top tags. Does not read bodies.",
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -586,6 +592,12 @@ pub fn tool_definitions() -> Value {
         {
             "name": "memento_search",
             "description": "Layer 2 hybrid search returning ranked node headers and one-line summaries only, never bodies.",
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -603,6 +615,12 @@ pub fn tool_definitions() -> Value {
         {
             "name": "memento_read",
             "description": "Read 1 to 5 atomic memory bodies with hydrated outbound and inbound Information Scent links.",
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -615,6 +633,12 @@ pub fn tool_definitions() -> Value {
         {
             "name": "memento_write",
             "description": "Contract-validated upsert of one atomic memory (max 1200 characters) with tags, TTL tier and optional links.",
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": true,
+                "idempotentHint": false,
+                "openWorldHint": false
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -646,6 +670,12 @@ pub fn tool_definitions() -> Value {
         {
             "name": "memento_link",
             "description": "Add or remove a typed graph edge between two existing virtual paths without rewriting bodies.",
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": true,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -661,6 +691,12 @@ pub fn tool_definitions() -> Value {
         {
             "name": "memento_forget",
             "description": "Delete an obsolete or scratch memory by virtual path.",
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": true,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -855,6 +891,32 @@ mod tests {
         for tool in tools {
             assert_eq!(tool["inputSchema"]["additionalProperties"], false);
             assert!(tool["inputSchema"]["type"] == "object");
+            let annotations = &tool["annotations"];
+            for hint in [
+                "readOnlyHint",
+                "destructiveHint",
+                "idempotentHint",
+                "openWorldHint",
+            ] {
+                assert!(
+                    annotations[hint].is_boolean(),
+                    "{} is missing a boolean {hint}",
+                    tool["name"]
+                );
+            }
+            if annotations["readOnlyHint"] == true {
+                assert_eq!(
+                    annotations["destructiveHint"], false,
+                    "{} is read-only but marked destructive",
+                    tool["name"]
+                );
+            }
+            // The store is local-only: no tool reaches an open world.
+            assert_eq!(
+                annotations["openWorldHint"], false,
+                "{} must not claim an open world",
+                tool["name"]
+            );
         }
     }
 

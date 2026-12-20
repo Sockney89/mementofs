@@ -1,5 +1,11 @@
 [
   {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
     "description": "Layer 1 discovery: virtual directory tree with node counts, latest update and top tags. Does not read bodies.",
     "inputSchema": {
       "additionalProperties": false,
@@ -21,6 +27,12 @@
     "name": "memento_overview"
   },
   {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
     "description": "Layer 2 hybrid search returning ranked node headers and one-line summaries only, never bodies.",
     "inputSchema": {
       "additionalProperties": false,
@@ -63,6 +75,12 @@
     "name": "memento_search"
   },
   {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
     "description": "Read 1 to 5 atomic memory bodies with hydrated outbound and inbound Information Scent links.",
     "inputSchema": {
       "additionalProperties": false,
@@ -84,6 +102,12 @@
     "name": "memento_read"
   },
   {
+    "annotations": {
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
     "description": "Contract-validated upsert of one atomic memory (max 1200 characters) with tags, TTL tier and optional links.",
     "inputSchema": {
       "additionalProperties": false,
@@ -174,6 +198,12 @@
     "name": "memento_write"
   },
   {
+    "annotations": {
+      "destructiveHint": true,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
     "description": "Add or remove a typed graph edge between two existing virtual paths without rewriting bodies.",
     "inputSchema": {
       "additionalProperties": false,
@@ -208,6 +238,12 @@
     "name": "memento_link"
   },
   {
+    "annotations": {
+      "destructiveHint": true,
+      "idempotentHint": true,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
     "description": "Delete an obsolete or scratch memory by virtual path.",
     "inputSchema": {
       "additionalProperties": false,
