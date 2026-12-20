@@ -894,4 +894,55 @@ mod tests {
         assert_eq!(lifecycle(&store), before);
         assert_eq!(store.wal_bytes(), wal_before);
     }
+
+    #[tokio::test]
+    async fn graph_rpc_round_trips_over_ipc() {
+        use crate::contract::WriteInput;
+        use crate::model::TtlTier;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (store, _) = PersistentStore::open(StorageConfig::new(dir.path())).unwrap();
+        let shared: SharedStore = Arc::new(Mutex::new(store));
+        shared
+            .lock()
+            .write(
+                WriteInput::new(
+                    "/projects/a/one",
+                    "Demo title",
+                    "A sufficiently long one-line summary.",
+                    "Body text.",
+                    vec!["demo".to_string(), "test".to_string()],
+                    TtlTier::Architectural,
+                ),
+                crate::unix_now(),
+            )
+            .unwrap();
+
+        let endpoint = Endpoint::for_data_dir(dir.path());
+        let mut listener = IpcListener::bind(&endpoint).await.unwrap();
+        let server = tokio::spawn(async move {
+            let stream = listener.accept().await.unwrap();
+            handle_connection(stream, shared, Arc::new(Notify::new())).await
+        });
+
+        let mut stream = ipc::connect(&endpoint).await.unwrap();
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "mementofs/graph/level",
+            "params": { "path_prefix": "/projects" }
+        });
+        ipc::write_message(&mut stream, &request.to_string())
+            .await
+            .unwrap();
+        let mut reader = BufReader::new(stream);
+        let line = ipc::read_message(&mut reader).await.unwrap().unwrap();
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(reply["id"], 7);
+        assert_eq!(reply["result"]["groups"][0]["path"], "/projects/a");
+
+        // Closing the client ends the session.
+        drop(reader);
+        let _ = server.await.expect("server task should not panic");
+    }
 }
