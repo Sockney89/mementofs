@@ -9,12 +9,28 @@
 //!   signal, not a UI one,
 //! - closing the window hides it to the system tray instead of exiting.
 
+mod cache;
+mod client;
+mod graph;
+
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
+use std::time::{Duration, Instant};
 
 use eframe::egui;
+use mementofs::ipc::Endpoint;
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{TrayIcon, TrayIconBuilder};
+
+use cache::GraphCache;
+use client::{GraphClient, IpcTransport};
+use graph::{GraphQuery, GraphReply};
+
+/// How often the daemon fingerprint is polled for cache invalidation.
+const POLL_INTERVAL: Duration = Duration::from_secs(5);
+/// Hard cap on the UI-side graph cache.
+const CACHE_BUDGET: usize = 64 * 1024 * 1024;
 
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
@@ -39,6 +55,14 @@ struct ViewerApp {
     show_id: MenuId,
     quit_id: MenuId,
     should_quit: bool,
+
+    data_dir: PathBuf,
+    client: GraphClient,
+    cache: GraphCache,
+    status: String,
+    /// Daemon identity + size fingerprint; a change clears the cache.
+    fingerprint: Option<(u64, u64, u64)>,
+    last_poll: Instant,
 }
 
 impl ViewerApp {
@@ -66,12 +90,78 @@ impl ViewerApp {
             .build()
             .ok();
 
-        Self {
+        let data_dir = resolve_data_dir();
+        let endpoint = Endpoint::for_data_dir(&data_dir);
+        let repaint = cc.egui_ctx.clone();
+        let client = GraphClient::spawn(IpcTransport::new(endpoint), move || {
+            repaint.request_repaint()
+        });
+
+        let app = Self {
             _tray: tray,
             menu_events,
             show_id: show.id().clone(),
             quit_id: quit.id().clone(),
             should_quit: false,
+            data_dir,
+            client,
+            cache: GraphCache::new(CACHE_BUDGET),
+            status: "loading root level".to_string(),
+            fingerprint: None,
+            last_poll: Instant::now(),
+        };
+        app.request_root();
+        app
+    }
+
+    fn request_root(&self) {
+        self.client.request(GraphQuery::Level { prefix: None });
+    }
+
+    fn invalidate_and_reload(&mut self) {
+        self.client.invalidate();
+        self.cache.clear();
+        self.request_root();
+    }
+
+    /// Drain worker replies; runs while the window is hidden too.
+    fn pump(&mut self) {
+        for reply in self.client.poll() {
+            match reply {
+                GraphReply::Stats {
+                    nodes,
+                    wal_bytes,
+                    pid,
+                    ..
+                } => {
+                    let fingerprint = (pid, nodes, wal_bytes);
+                    if self
+                        .fingerprint
+                        .is_some_and(|previous| previous != fingerprint)
+                    {
+                        self.invalidate_and_reload();
+                    }
+                    self.fingerprint = Some(fingerprint);
+                }
+                failed @ GraphReply::Failed { .. } => {
+                    if let GraphReply::Failed { error, .. } = &failed {
+                        self.status = format!("daemon unavailable: {error}");
+                    }
+                }
+                reply => {
+                    self.status = format!(
+                        "{} entries cached ({} KiB)",
+                        self.cache.len(),
+                        self.cache.bytes() / 1024
+                    );
+                    self.cache.insert(reply);
+                }
+            }
+        }
+
+        if self.last_poll.elapsed() >= POLL_INTERVAL {
+            self.client.request(GraphQuery::Stats);
+            self.last_poll = Instant::now();
         }
     }
 }
@@ -95,6 +185,10 @@ impl eframe::App for ViewerApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
+
+        self.pump();
+        // Keep the fingerprint poll alive while the window is idle.
+        ctx.request_repaint_after(POLL_INTERVAL);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -102,9 +196,31 @@ impl eframe::App for ViewerApp {
             ui.heading("MementoFS graph");
             ui.label("Experimental viewer: read-only, aggregates only, no touch.");
             ui.separator();
+            ui.label(format!("data dir: {}", self.data_dir.display()));
+            ui.label(&self.status);
+            if ui.button("Reload").clicked() {
+                self.invalidate_and_reload();
+            }
+            ui.separator();
             ui.label("Graph canvas lands in the next milestone.");
         });
     }
+}
+
+/// `--data-dir` / `MEMENTOFS_DATA_DIR`, else the platform default.
+fn resolve_data_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("MEMENTOFS_DATA_DIR") {
+        return PathBuf::from(dir);
+    }
+    let mut args = std::env::args_os().skip(1);
+    while let Some(arg) = args.next() {
+        if arg.to_str() == Some("--data-dir")
+            && let Some(dir) = args.next()
+        {
+            return PathBuf::from(dir);
+        }
+    }
+    mementofs::default_data_dir().unwrap_or_default()
 }
 
 /// A simple generated tray icon, so the crate needs no binary asset yet.

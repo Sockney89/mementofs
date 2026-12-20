@@ -714,12 +714,10 @@ fn make_std_handles_non_inheritable() {
 }
 
 fn resolve_data_dir(flag: Option<PathBuf>) -> io::Result<PathBuf> {
-    if let Some(dir) = flag {
-        return Ok(dir);
+    match flag {
+        Some(dir) => Ok(dir),
+        None => crate::default_data_dir(),
     }
-    dirs::data_local_dir()
-        .map(|dir| dir.join("mementofs"))
-        .ok_or_else(|| io::Error::other("cannot determine a local data directory; pass --data-dir"))
 }
 
 async fn run_standalone(

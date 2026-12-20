@@ -29,3 +29,12 @@ pub fn unix_now() -> i64 {
         .map(|duration| duration.as_secs() as i64)
         .unwrap_or(0)
 }
+
+/// Platform default data directory, shared by the daemon, CLI and UI.
+pub fn default_data_dir() -> std::io::Result<std::path::PathBuf> {
+    dirs::data_local_dir()
+        .map(|dir| dir.join("mementofs"))
+        .ok_or_else(|| {
+            std::io::Error::other("cannot determine a local data directory; pass --data-dir")
+        })
+}

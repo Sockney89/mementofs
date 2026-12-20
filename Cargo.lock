@@ -3102,6 +3102,8 @@ version = "0.1.0"
 dependencies = [
  "eframe",
  "mementofs",
+ "serde_json",
+ "tokio",
  "tray-icon",
 ]
 
