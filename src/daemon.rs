@@ -4,6 +4,7 @@
 //! `serve_session` is transport-agnostic and is reused by `mcp --standalone`:
 //! the daemon and standalone mode run exactly the same MCP handler.
 
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -22,6 +23,7 @@ use crate::logging;
 use crate::mcp::{self, SessionPolicy, SharedStore};
 use crate::scope::Scope;
 use crate::storage::{PersistentStore, SNAPSHOT_FILE, StorageConfig};
+use crate::store::ReadOutcome;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -338,6 +340,108 @@ async fn request_stats(endpoint: &Endpoint, prefix: Option<&str>) -> io::Result<
     Ok(response.get("result").cloned().unwrap_or(Value::Null))
 }
 
+/// Handle one read-only graph RPC against the store.
+///
+/// This is the UI's only window into the graph: aggregates, one bounded page
+/// or one node at a time, all through non-touching reads. Access counts, TTLs
+/// and the WAL are never changed here.
+fn graph_result(
+    store: &mut PersistentStore,
+    method: &str,
+    params: &Value,
+    now: i64,
+) -> Result<Value, String> {
+    match method {
+        "mementofs/graph/level" => {
+            let prefix = match params.get("path_prefix") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(prefix)) if prefix.starts_with('/') => Some(prefix.as_str()),
+                Some(_) => {
+                    return Err("path_prefix must be a string starting with '/'".to_string());
+                }
+            };
+            let max_groups = params
+                .get("max_groups")
+                .and_then(Value::as_u64)
+                .map_or(512, |value| value.clamp(1, 2048)) as usize;
+
+            let mut level = store.graph_level(prefix, now);
+            let total = level.groups.len();
+            let truncated = total.saturating_sub(max_groups);
+            if truncated > 0 {
+                level.groups.truncate(max_groups);
+                let kept: HashSet<&str> = level
+                    .groups
+                    .iter()
+                    .map(|group| group.path.as_str())
+                    .collect();
+                level
+                    .edges
+                    .retain(|edge| kept.contains(edge.source.as_str()));
+                for edge in &mut level.edges {
+                    if edge
+                        .target
+                        .as_deref()
+                        .is_some_and(|target| !kept.contains(target))
+                    {
+                        edge.target = None;
+                    }
+                }
+            }
+
+            let mut value = serde_json::to_value(&level).map_err(|error| error.to_string())?;
+            value["truncated_groups"] = json!(truncated);
+            Ok(value)
+        }
+        "mementofs/graph/nodes" => {
+            let prefix = params
+                .get("path_prefix")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "path_prefix is required".to_string())?;
+            if !prefix.starts_with('/') {
+                return Err("path_prefix must start with '/'".to_string());
+            }
+            let limit = params
+                .get("limit")
+                .and_then(Value::as_u64)
+                .map_or(100, |value| value.clamp(1, 500)) as usize;
+            let cursor = match params.get("cursor") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(cursor)) => Some(cursor.as_str()),
+                Some(_) => return Err("cursor must be a string".to_string()),
+            };
+
+            let page = store.nodes_page(prefix, cursor, limit, now);
+            serde_json::to_value(&page).map_err(|error| error.to_string())
+        }
+        "mementofs/graph/node" => {
+            let path = params
+                .get("path")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "path is required".to_string())?;
+
+            // `peek` renders the note without touching it: no access count,
+            // no TTL extension and no WAL frame.
+            let outcome = store
+                .peek_scoped(&[path.to_string()], now, None)
+                .into_iter()
+                .next();
+            match outcome {
+                Some(ReadOutcome::Found {
+                    node_id, rendered, ..
+                }) => Ok(json!({
+                    "status": "found",
+                    "node": store.store().node_by_id(node_id),
+                    "rendered": rendered,
+                })),
+                Some(ReadOutcome::Expired { .. }) => Ok(json!({ "status": "expired" })),
+                _ => Ok(json!({ "status": "not_found" })),
+            }
+        }
+        _ => unreachable!("only mementofs/graph/* methods are dispatched here"),
+    }
+}
+
 async fn handle_connection(
     stream: IpcStream,
     shared: SharedStore,
@@ -431,6 +535,27 @@ where
                                 "index_state": store.index_state(),
                             }
                         })
+                    };
+                    ipc::write_message(&mut writer, &reply.to_string()).await?;
+                    continue;
+                }
+                method if method.starts_with("mementofs/graph/") => {
+                    let id = message.get("id").cloned().unwrap_or(Value::Null);
+                    let params = message.get("params").cloned().unwrap_or_else(|| json!({}));
+                    // One lock for the whole query: the fold streams over the
+                    // store instead of copying it out.
+                    let reply = {
+                        let mut store = shared.lock();
+                        match graph_result(&mut store, method, &params, crate::unix_now()) {
+                            Ok(result) => {
+                                json!({ "jsonrpc": "2.0", "id": id, "result": result })
+                            }
+                            Err(message) => json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": { "code": -32602, "message": message }
+                            }),
+                        }
                     };
                     ipc::write_message(&mut writer, &reply.to_string()).await?;
                     continue;
@@ -673,5 +798,100 @@ mod tests {
         let status = status(dir.path()).await;
         assert_eq!(status["running"], false);
         assert_eq!(status["discovery_stale"], true);
+    }
+
+    #[test]
+    fn graph_rpcs_are_read_only() {
+        use crate::contract::WriteInput;
+        use crate::model::{EdgeRelation, TtlTier};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, _) = PersistentStore::open(StorageConfig::new(dir.path())).unwrap();
+        let now = 1_000_000;
+        let input = |path: &str| {
+            WriteInput::new(
+                path,
+                "Demo title",
+                "A sufficiently long one-line summary.",
+                "Body text.",
+                vec!["demo".to_string(), "test".to_string()],
+                TtlTier::Architectural,
+            )
+        };
+        for path in ["/projects/a/one", "/projects/a/two", "/projects/b/one"] {
+            store.write(input(path), now).unwrap();
+        }
+        store
+            .link(
+                "/projects/a/one",
+                "/projects/b/one",
+                EdgeRelation::RelatesTo,
+                false,
+                now,
+            )
+            .unwrap();
+
+        let lifecycle = |store: &PersistentStore| {
+            let mut rows: Vec<_> = store
+                .store()
+                .iter_nodes()
+                .map(|node| {
+                    (
+                        node.path.clone(),
+                        node.access_count,
+                        node.last_accessed_at,
+                        node.expires_at,
+                    )
+                })
+                .collect();
+            rows.sort();
+            rows
+        };
+        let before = lifecycle(&store);
+        let wal_before = store.wal_bytes();
+
+        let level = graph_result(
+            &mut store,
+            "mementofs/graph/level",
+            &json!({ "path_prefix": "/projects" }),
+            now,
+        )
+        .unwrap();
+        assert_eq!(level["groups"].as_array().unwrap().len(), 2);
+        assert_eq!(level["edges"].as_array().unwrap().len(), 1);
+        assert_eq!(level["truncated_groups"], 0);
+
+        let page = graph_result(
+            &mut store,
+            "mementofs/graph/nodes",
+            &json!({ "path_prefix": "/projects/a", "limit": 1 }),
+            now,
+        )
+        .unwrap();
+        assert_eq!(page["nodes"].as_array().unwrap().len(), 1);
+        assert!(page["next_cursor"].is_string());
+
+        let detail = graph_result(
+            &mut store,
+            "mementofs/graph/node",
+            &json!({ "path": "/projects/a/one" }),
+            now,
+        )
+        .unwrap();
+        assert_eq!(detail["status"], "found");
+        assert_eq!(detail["node"]["access_count"], 0);
+
+        let missing = graph_result(
+            &mut store,
+            "mementofs/graph/node",
+            &json!({ "path": "/projects/missing" }),
+            now,
+        )
+        .unwrap();
+        assert_eq!(missing["status"], "not_found");
+
+        // Human browsing must not move access counts, TTLs or the WAL.
+        assert_eq!(lifecycle(&store), before);
+        assert_eq!(store.wal_bytes(), wal_before);
     }
 }

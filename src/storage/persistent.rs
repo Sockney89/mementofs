@@ -14,7 +14,10 @@ use crate::index::vector::{EmbedError, Embedder};
 use crate::logging;
 use crate::model::{EdgeRelation, MemoryNode, NodeId};
 use crate::scope::Scope;
-use crate::store::{MemoryStore, ReadOutcome, StoreError, StoreState, WriteError, WriteReceipt};
+use crate::store::{
+    GraphLevel, MemoryStore, NodePage, ReadOutcome, StoreError, StoreState, WriteError,
+    WriteReceipt,
+};
 
 use super::snapshot;
 use super::wal::{self, SyncPolicy, WalFrame, WalRecord, WalWriter};
@@ -434,6 +437,32 @@ impl PersistentStore {
     /// Layer 1 overview with lazy expiry eviction.
     pub fn overview(&mut self, prefix: Option<&str>, max_tags: usize, now: i64) -> Overview {
         self.store.overview(prefix, max_tags, now)
+    }
+
+    /// One aggregate level of the graph view; never touches nodes.
+    pub fn graph_level(&mut self, prefix: Option<&str>, now: i64) -> GraphLevel {
+        self.store.graph_level(prefix, now)
+    }
+
+    /// One page of node summaries; never touches nodes.
+    pub fn nodes_page(
+        &self,
+        prefix: &str,
+        after: Option<&str>,
+        limit: usize,
+        now: i64,
+    ) -> NodePage {
+        self.store.nodes_page(prefix, after, limit, now)
+    }
+
+    /// Read nodes for display without buffering or writing touches.
+    pub fn peek_scoped(
+        &self,
+        paths: &[String],
+        now: i64,
+        scope: Option<&Scope>,
+    ) -> Vec<ReadOutcome> {
+        self.store.peek_scoped(paths, now, scope)
     }
 
     /// Purge expired nodes in memory; the next snapshot makes it durable.

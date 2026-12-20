@@ -5,6 +5,7 @@
 //! concurrency and persistence layers arrive in later milestones.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Bound;
 
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
@@ -151,6 +152,29 @@ pub struct GraphEdge {
 pub struct GraphLevel {
     pub groups: Vec<GraphGroup>,
     pub edges: Vec<GraphEdge>,
+}
+
+/// Lightweight node projection for the graph viewer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NodeSummary {
+    pub id: NodeId,
+    pub path: String,
+    pub title: String,
+    pub tags: Vec<String>,
+    pub ttl_tier: TtlTier,
+    /// Importance adjusted for access reinforcement and age at request time.
+    pub importance: f32,
+    pub updated_at: i64,
+    pub expires_at: Option<i64>,
+    pub superseded: bool,
+}
+
+/// One page of node summaries, ordered by path.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct NodePage {
+    pub nodes: Vec<NodeSummary>,
+    /// Cursor for the next page, absent when the prefix is exhausted.
+    pub next_cursor: Option<String>,
 }
 
 /// Namespace-level counts for `mementofs stats`.
@@ -697,6 +721,66 @@ impl MemoryStore {
         });
 
         GraphLevel { groups, edges }
+    }
+
+    /// One page of active node summaries under `prefix`, ordered by path.
+    ///
+    /// Keyset pagination: pass the previous page's `next_cursor` as `after`.
+    /// Only a projection of at most `limit` nodes is copied out; the store is
+    /// iterated by reference. Expired and superseded nodes are skipped, like
+    /// the group aggregates. Never touches access counts or TTLs.
+    pub fn nodes_page(
+        &self,
+        prefix: &str,
+        after: Option<&str>,
+        limit: usize,
+        now: i64,
+    ) -> NodePage {
+        let limit = limit.max(1);
+        let mut prefix = prefix.trim_end_matches('/').to_string();
+        if prefix.is_empty() {
+            prefix.push('/');
+        }
+        let start = match after {
+            Some(after) => Bound::Excluded(after.to_string()),
+            None => Bound::Included(prefix.clone()),
+        };
+
+        let mut nodes = Vec::new();
+        let mut next_cursor = None;
+        for (path, id) in self.paths.range((start, Bound::Unbounded)) {
+            if !path.starts_with(&prefix) {
+                break;
+            }
+            if prefix != "/" && path != &prefix && !path[prefix.len()..].starts_with('/') {
+                continue;
+            }
+            let Some(node) = self.nodes.get(id) else {
+                continue;
+            };
+            if node.is_expired(now) || node.is_superseded() {
+                continue;
+            }
+            if nodes.len() == limit {
+                next_cursor = nodes
+                    .last()
+                    .map(|summary: &NodeSummary| summary.path.clone());
+                break;
+            }
+            nodes.push(NodeSummary {
+                id: node.id,
+                path: node.path.clone(),
+                title: node.title.clone(),
+                tags: node.tags.clone(),
+                ttl_tier: node.ttl_tier,
+                importance: node.effective_importance(now),
+                updated_at: node.updated_at,
+                expires_at: node.expires_at,
+                superseded: node.is_superseded(),
+            });
+        }
+
+        NodePage { nodes, next_cursor }
     }
 
     // ------------------------------------------------------------------
@@ -2184,6 +2268,44 @@ mod tests {
                 count: 1,
             }]
         );
+    }
+
+    #[test]
+    fn nodes_page_walks_every_active_node_once() {
+        let mut store = MemoryStore::new();
+        for path in [
+            "/projects/a",
+            "/projects/a/one",
+            "/projects/a/two",
+            "/projects/a/three",
+            "/projects/ab/four",
+        ] {
+            write(&mut store, path);
+        }
+
+        let before = lifecycle(&store);
+        let first = store.nodes_page("/projects/a", None, 2, NOW);
+        assert_eq!(
+            first
+                .nodes
+                .iter()
+                .map(|node| node.path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["/projects/a", "/projects/a/one"]
+        );
+
+        let cursor = first.next_cursor.expect("a second page exists");
+        let second = store.nodes_page("/projects/a", Some(&cursor), 2, NOW);
+        assert_eq!(
+            second
+                .nodes
+                .iter()
+                .map(|node| node.path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["/projects/a/three", "/projects/a/two"]
+        );
+        assert!(second.next_cursor.is_none());
+        assert_eq!(lifecycle(&store), before);
     }
 
     #[test]
