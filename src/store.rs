@@ -123,6 +123,36 @@ pub enum ReadOutcome {
     },
 }
 
+/// One group (directory) at a level of the graph view.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GraphGroup {
+    /// Virtual path prefix this group aggregates.
+    pub path: String,
+    /// Nodes in the whole subtree.
+    pub subtree_nodes: u32,
+    /// Nodes whose path is exactly this group, not in a child group.
+    pub direct_nodes: u32,
+    /// Newest `updated_at` in the subtree.
+    pub last_updated: i64,
+}
+
+/// Typed edges folded between visible groups at one graph level.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GraphEdge {
+    pub source: String,
+    /// `None` when the target lies outside the visible frontier.
+    pub target: Option<String>,
+    pub relation: EdgeRelation,
+    pub count: u32,
+}
+
+/// One aggregate level of the graph view: groups plus folded edges.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GraphLevel {
+    pub groups: Vec<GraphGroup>,
+    pub edges: Vec<GraphEdge>,
+}
+
 /// Namespace-level counts for `mementofs stats`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct StoreStats {
@@ -525,24 +555,148 @@ impl MemoryStore {
             if !seen.insert(path.clone()) {
                 continue;
             }
-            let Some(id) = self.paths.get(path).copied() else {
-                outcomes.push(ReadOutcome::NotFound { path: path.clone() });
-                continue;
-            };
-            if self.nodes.get(&id).is_some_and(|node| node.is_expired(now)) {
-                outcomes.push(ReadOutcome::Expired { path: path.clone() });
-                continue;
+            match self.resolve_read(path, now) {
+                Ok(id) => {
+                    self.touch(id, now);
+                    outcomes.push(ReadOutcome::Found {
+                        path: path.clone(),
+                        node_id: id,
+                        rendered: self.render(id, now, scope),
+                    });
+                }
+                Err(outcome) => outcomes.push(outcome),
             }
-            self.touch(id, now);
-            let rendered = self.render(id, now, scope);
-            outcomes.push(ReadOutcome::Found {
-                path: path.clone(),
-                node_id: id,
-                rendered,
-            });
         }
 
         outcomes
+    }
+
+    /// Read paths without touching access metrics or the TTL.
+    ///
+    /// Same lookup, dedupe and expiry semantics as [`Self::read_scoped`], but a
+    /// pure observation: `access_count`, `last_accessed_at` and `expires_at`
+    /// are unchanged and nothing is queued for the WAL. The graph viewer uses
+    /// this so that human browsing never reinforces a memory's importance or
+    /// extends its lifetime -- touching is a signal from agents, not a UI.
+    pub fn peek(&self, paths: &[String], now: i64) -> Vec<ReadOutcome> {
+        self.peek_scoped(paths, now, None)
+    }
+
+    /// [`Self::peek`] with scent links filtered to `scope`.
+    pub fn peek_scoped(
+        &self,
+        paths: &[String],
+        now: i64,
+        scope: Option<&Scope>,
+    ) -> Vec<ReadOutcome> {
+        let mut seen = HashSet::new();
+        let mut outcomes = Vec::new();
+
+        for path in paths {
+            if !seen.insert(path.clone()) {
+                continue;
+            }
+            match self.resolve_read(path, now) {
+                Ok(id) => outcomes.push(ReadOutcome::Found {
+                    path: path.clone(),
+                    node_id: id,
+                    rendered: self.render(id, now, scope),
+                }),
+                Err(outcome) => outcomes.push(outcome),
+            }
+        }
+
+        outcomes
+    }
+
+    /// Resolve one path for a read or peek, without mutating anything.
+    fn resolve_read(&self, path: &str, now: i64) -> Result<NodeId, ReadOutcome> {
+        let Some(id) = self.paths.get(path).copied() else {
+            return Err(ReadOutcome::NotFound {
+                path: path.to_string(),
+            });
+        };
+        if self.nodes.get(&id).is_some_and(|node| node.is_expired(now)) {
+            return Err(ReadOutcome::Expired {
+                path: path.to_string(),
+            });
+        }
+        Ok(id)
+    }
+
+    /// Aggregate one level of the graph view, rooted at `prefix`.
+    ///
+    /// Returns the immediate child groups with subtree/direct counts and the
+    /// typed edges between them folded into counts (`target: None` when an
+    /// edge leaves the visible frontier). Nothing is materialized: the scan
+    /// streams over nodes already in memory and the result is bounded by the
+    /// number of groups and group pairs. Nodes are never touched -- access
+    /// counts and TTLs are unchanged; only expired registry entries may be
+    /// evicted, as with any overview query.
+    ///
+    /// The cost is O(nodes in the visible subtrees + their edges) per level.
+    /// Callers cache levels and drop them when a group collapses.
+    pub fn graph_level(&mut self, prefix: Option<&str>, now: i64) -> GraphLevel {
+        let overview = self.registry.overview(&self.nodes, prefix, 0, now);
+        let groups: Vec<GraphGroup> = overview
+            .directories
+            .into_iter()
+            .map(|directory| GraphGroup {
+                direct_nodes: self.registry.direct_count(&directory.path),
+                path: directory.path,
+                subtree_nodes: directory.node_count,
+                last_updated: directory.last_updated,
+            })
+            .collect();
+
+        let by_path: HashMap<&str, usize> = groups
+            .iter()
+            .enumerate()
+            .map(|(index, group)| (group.path.as_str(), index))
+            .collect();
+
+        let mut folded: HashMap<(&str, Option<&str>, EdgeRelation), u32> = HashMap::new();
+        for group in &groups {
+            for node in self.nodes_in_prefix(&group.path) {
+                if node.is_expired(now) || node.is_superseded() {
+                    continue;
+                }
+                let Some(edges) = self.outbound.get(&node.id) else {
+                    continue;
+                };
+                for edge in edges {
+                    let Some(target) = self.nodes.get(&edge.target) else {
+                        continue;
+                    };
+                    if target.is_expired(now) || target.is_superseded() {
+                        continue;
+                    }
+                    let target_group = longest_group_prefix(&by_path, &target.path);
+                    *folded
+                        .entry((group.path.as_str(), target_group, edge.relation))
+                        .or_default() += 1;
+                }
+            }
+        }
+
+        let mut edges: Vec<GraphEdge> = folded
+            .into_iter()
+            .map(|((source, target, relation), count)| GraphEdge {
+                source: source.to_string(),
+                target: target.map(str::to_string),
+                relation,
+                count,
+            })
+            .collect();
+        edges.sort_by(|a, b| {
+            (a.source.as_str(), a.target.as_deref(), a.relation.as_str()).cmp(&(
+                b.source.as_str(),
+                b.target.as_deref(),
+                b.relation.as_str(),
+            ))
+        });
+
+        GraphLevel { groups, edges }
     }
 
     // ------------------------------------------------------------------
@@ -1596,6 +1750,24 @@ fn format_age(seconds: i64) -> String {
     }
 }
 
+/// Longest visible group that contains `path`, if any.
+///
+/// Groups are directory prefixes, so walking up the path segment by segment
+/// finds the most specific one; `None` means the path is outside the frontier.
+fn longest_group_prefix<'a>(groups: &HashMap<&'a str, usize>, path: &str) -> Option<&'a str> {
+    let mut end = path.len();
+    while end > 0 {
+        if let Some((group, _)) = groups.get_key_value(&path[..end]) {
+            return Some(group);
+        }
+        match path[..end].rfind('/') {
+            Some(0) | None => return groups.get_key_value("/").map(|(group, _)| *group),
+            Some(index) => end = index,
+        }
+    }
+    groups.get_key_value("/").map(|(group, _)| *group)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1616,6 +1788,23 @@ mod tests {
 
     fn write(store: &mut MemoryStore, path: &str) -> WriteReceipt {
         store.write(input(path), NOW).expect("write should succeed")
+    }
+
+    /// Access/TTL state of every node, sorted for stable comparison.
+    fn lifecycle(store: &MemoryStore) -> Vec<(String, u32, i64, Option<i64>)> {
+        let mut rows: Vec<_> = store
+            .iter_nodes()
+            .map(|node| {
+                (
+                    node.path.clone(),
+                    node.access_count,
+                    node.last_accessed_at,
+                    node.expires_at,
+                )
+            })
+            .collect();
+        rows.sort();
+        rows
     }
 
     #[test]
@@ -1837,6 +2026,164 @@ mod tests {
         );
         assert_eq!(outcomes.len(), 2);
         assert!(matches!(outcomes[1], ReadOutcome::NotFound { .. }));
+    }
+
+    #[test]
+    fn peek_does_not_touch_or_extend_ttl() {
+        let mut store = MemoryStore::new();
+        write(&mut store, "/projects/demo/a");
+        let path = "/projects/demo/a".to_string();
+        let before = store.node("/projects/demo/a").unwrap().clone();
+
+        let outcomes = store.peek(std::slice::from_ref(&path), NOW + 100);
+
+        let after = store.node("/projects/demo/a").unwrap();
+        assert!(matches!(outcomes[0], ReadOutcome::Found { .. }));
+        assert_eq!(after.access_count, before.access_count);
+        assert_eq!(after.last_accessed_at, before.last_accessed_at);
+        assert_eq!(after.expires_at, before.expires_at);
+        assert_eq!(
+            after.effective_importance(NOW + 100),
+            before.effective_importance(NOW + 100)
+        );
+    }
+
+    #[test]
+    fn peek_matches_read_lookup_semantics_without_touching() {
+        let mut store = MemoryStore::new();
+        write(&mut store, "/projects/demo/a");
+        let mut short = input("/projects/demo/short");
+        short.ttl_tier = Some(TtlTier::Ephemeral);
+        store.write(short, NOW).unwrap();
+
+        let peeked = store.peek(
+            &[
+                "/projects/demo/a".to_string(),
+                "/projects/demo/a".to_string(),
+                "/projects/demo/missing".to_string(),
+            ],
+            NOW + 1,
+        );
+        assert_eq!(peeked.len(), 2);
+        assert!(matches!(
+            &peeked[0],
+            ReadOutcome::Found { rendered, .. } if rendered.contains("reads: 0")
+        ));
+        assert!(matches!(peeked[1], ReadOutcome::NotFound { .. }));
+
+        let expired = store.peek(
+            &["/projects/demo/short".to_string()],
+            NOW + TtlTier::Ephemeral.base_ttl_secs().unwrap() + 1,
+        );
+        assert!(matches!(expired[0], ReadOutcome::Expired { .. }));
+
+        // None of the peeks above changed the access metrics or TTL.
+        let node = store.node("/projects/demo/a").unwrap();
+        assert_eq!(node.access_count, 0);
+        assert_eq!(node.last_accessed_at, NOW);
+        assert_eq!(
+            node.expires_at,
+            Some(NOW + TtlTier::Architectural.base_ttl_secs().unwrap())
+        );
+    }
+
+    #[test]
+    fn graph_level_aggregates_groups_and_edges_without_touching() {
+        let mut store = MemoryStore::new();
+        write(&mut store, "/projects/alpha");
+        write(&mut store, "/projects/alpha/one");
+        write(&mut store, "/projects/alpha/two");
+        write(&mut store, "/projects/beta/one");
+        store
+            .link(
+                "/projects/alpha/one",
+                "/projects/beta/one",
+                EdgeRelation::RelatesTo,
+                false,
+            )
+            .unwrap();
+        store
+            .link(
+                "/projects/alpha/two",
+                "/projects/alpha/one",
+                EdgeRelation::DependsOn,
+                false,
+            )
+            .unwrap();
+
+        let before = lifecycle(&store);
+        let level = store.graph_level(Some("/projects"), NOW);
+
+        let alpha = level
+            .groups
+            .iter()
+            .find(|group| group.path == "/projects/alpha")
+            .unwrap();
+        assert_eq!(alpha.subtree_nodes, 3);
+        assert_eq!(alpha.direct_nodes, 1);
+        assert_eq!(
+            level
+                .groups
+                .iter()
+                .find(|group| group.path == "/projects/beta")
+                .unwrap()
+                .subtree_nodes,
+            1
+        );
+        assert_eq!(
+            level.edges,
+            vec![
+                GraphEdge {
+                    source: "/projects/alpha".to_string(),
+                    target: Some("/projects/alpha".to_string()),
+                    relation: EdgeRelation::DependsOn,
+                    count: 1,
+                },
+                GraphEdge {
+                    source: "/projects/alpha".to_string(),
+                    target: Some("/projects/beta".to_string()),
+                    relation: EdgeRelation::RelatesTo,
+                    count: 1,
+                },
+            ]
+        );
+        assert_eq!(lifecycle(&store), before);
+    }
+
+    #[test]
+    fn graph_level_buckets_edges_leaving_the_frontier() {
+        let mut store = MemoryStore::new();
+        write(&mut store, "/projects/alpha/one");
+        write(&mut store, "/projects/alpha/two");
+        write(&mut store, "/projects/beta/one");
+        store
+            .link(
+                "/projects/alpha/one",
+                "/projects/beta/one",
+                EdgeRelation::Calls,
+                false,
+            )
+            .unwrap();
+
+        let level = store.graph_level(Some("/projects/alpha"), NOW);
+
+        assert_eq!(
+            level
+                .groups
+                .iter()
+                .map(|group| group.path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["/projects/alpha/one", "/projects/alpha/two"]
+        );
+        assert_eq!(
+            level.edges,
+            vec![GraphEdge {
+                source: "/projects/alpha/one".to_string(),
+                target: None,
+                relation: EdgeRelation::Calls,
+                count: 1,
+            }]
+        );
     }
 
     #[test]

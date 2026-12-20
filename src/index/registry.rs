@@ -255,6 +255,29 @@ impl RegistryIndex {
         }
     }
 
+    /// Nodes stored exactly at `path`, excluding everything in its subtree.
+    ///
+    /// Every node adds itself to each path prefix, so a directory's count is
+    /// its whole subtree; subtracting the immediate children leaves the nodes
+    /// whose path is exactly `path`.
+    pub fn direct_count(&self, path: &str) -> u32 {
+        let Some(aggregate) = self.directories.get(path) else {
+            return 0;
+        };
+        let children: u32 = self
+            .children
+            .get(path)
+            .map(|children| {
+                children
+                    .iter()
+                    .filter_map(|child| self.directories.get(child))
+                    .map(|child| child.count)
+                    .sum()
+            })
+            .unwrap_or(0);
+        aggregate.count.saturating_sub(children)
+    }
+
     /// Build the Layer 1 view for a prefix, evicting expired nodes first.
     pub fn overview(
         &mut self,
