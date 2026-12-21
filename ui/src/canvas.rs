@@ -4,7 +4,7 @@
 //! rectangle are skipped, labels appear only past a zoom threshold, and the
 //! caller caps how many groups can be visible at once.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::time::Instant;
 
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, Vec2};
@@ -59,6 +59,7 @@ struct View<'a> {
     edges: &'a [VisibleEdge],
     placements: &'a BTreeMap<String, Placement>,
     selected: Option<&'a str>,
+    hidden_relations: &'a HashSet<EdgeRelation>,
     now: Instant,
 }
 
@@ -133,6 +134,7 @@ impl Canvas {
         placements: &BTreeMap<String, Placement>,
         edges: &[VisibleEdge],
         selected: Option<&str>,
+        hidden_relations: &HashSet<EdgeRelation>,
     ) -> CanvasAction {
         let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
         let painter = ui.painter_at(rect);
@@ -220,6 +222,7 @@ impl Canvas {
             edges,
             placements,
             selected,
+            hidden_relations,
             now,
         };
         self.draw_edges(&painter, rect, &view);
@@ -329,6 +332,9 @@ impl Canvas {
                 continue;
             };
             if edge.source == edge.target {
+                continue;
+            }
+            if view.hidden_relations.contains(&edge.relation) {
                 continue;
             }
             let from = self.transform.to_screen(source.pos);

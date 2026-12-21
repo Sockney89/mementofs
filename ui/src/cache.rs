@@ -21,7 +21,10 @@ pub enum CacheKey {
         cursor: Option<String>,
     },
     Node(String),
-    Find(String),
+    Find {
+        text: String,
+        tag: Option<String>,
+    },
 }
 
 impl CacheKey {
@@ -34,7 +37,10 @@ impl CacheKey {
                 cursor: cursor.clone(),
             }),
             GraphQuery::Node { path } => Some(Self::Node(path.clone())),
-            GraphQuery::Find { text } => Some(Self::Find(text.clone())),
+            GraphQuery::Find { text, tag } => Some(Self::Find {
+                text: text.clone(),
+                tag: tag.clone(),
+            }),
             GraphQuery::Fingerprint | GraphQuery::Stats => None,
         }
     }
@@ -50,7 +56,10 @@ impl GraphReply {
                 cursor: cursor.clone(),
             }),
             Self::Node { path, .. } => Some(CacheKey::Node(path.clone())),
-            Self::Search { text, .. } => Some(CacheKey::Find(text.clone())),
+            Self::Search { text, tag, .. } => Some(CacheKey::Find {
+                text: text.clone(),
+                tag: tag.clone(),
+            }),
             Self::Stats { .. } | Self::Fingerprint { .. } | Self::Failed { .. } => None,
         }
     }
@@ -102,7 +111,7 @@ pub fn reply_bytes(reply: &GraphReply) -> usize {
             NodeDetail::Found { node, rendered } => node_bytes(node) + rendered.len(),
             NodeDetail::NotFound | NodeDetail::Expired => 32,
         },
-        GraphReply::Search { nodes, text } => {
+        GraphReply::Search { nodes, text, .. } => {
             text.len()
                 + nodes
                     .iter()

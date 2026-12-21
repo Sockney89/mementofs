@@ -23,7 +23,7 @@ pub enum GraphQuery {
     #[allow(dead_code)] // requested by the detail-panel milestone
     Node { path: String },
     /// Header-only search over the note index.
-    Find { text: String },
+    Find { text: String, tag: Option<String> },
     /// O(1) daemon identity and size, polled to invalidate caches.
     Fingerprint,
     /// Full namespace statistics, requested on demand.
@@ -44,7 +44,9 @@ impl GraphQuery {
                 json!({ "path_prefix": prefix, "cursor": cursor, "limit": limit }),
             ),
             Self::Node { path } => ("mementofs/graph/node", json!({ "path": path })),
-            Self::Find { text } => ("mementofs/graph/find", json!({ "query": text })),
+            Self::Find { text, tag } => {
+                ("mementofs/graph/find", json!({ "query": text, "tag": tag }))
+            }
             Self::Fingerprint => ("mementofs/fingerprint", json!({})),
             Self::Stats => ("mementofs/stats", json!({})),
         }
@@ -81,6 +83,7 @@ pub enum GraphReply {
     },
     Search {
         text: String,
+        tag: Option<String>,
         nodes: Vec<NodeSummary>,
     },
     Fingerprint {
@@ -162,7 +165,7 @@ impl GraphReply {
                     detail,
                 })
             }
-            GraphQuery::Find { text } => {
+            GraphQuery::Find { text, tag } => {
                 let nodes = result
                     .get("nodes")
                     .cloned()
@@ -173,6 +176,7 @@ impl GraphReply {
                     })?;
                 Ok(Self::Search {
                     text: text.clone(),
+                    tag: tag.clone(),
                     nodes,
                 })
             }

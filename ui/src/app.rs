@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 use mementofs::ipc::Endpoint;
+use mementofs::model::EdgeRelation;
 use mementofs::store::{GraphLevel, NodePage, NodeSummary};
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{TrayIcon, TrayIconBuilder};
@@ -181,7 +182,10 @@ pub struct ViewerApp {
     page: Option<PageState>,
     detail: Option<DetailState>,
     search: String,
+    tag_filter: String,
     search_results: Vec<NodeSummary>,
+    /// Relations not drawn on the canvas.
+    hidden_relations: HashSet<EdgeRelation>,
     /// Path the search is trying to reveal by expanding its ancestors.
     reveal: Option<String>,
     history: History,
@@ -287,7 +291,9 @@ impl ViewerApp {
             page: None,
             detail: None,
             search: String::new(),
+            tag_filter: String::new(),
             search_results: Vec::new(),
+            hidden_relations: HashSet::new(),
             reveal: None,
             history: History::default(),
             canvas: Canvas::default(),
@@ -405,11 +411,15 @@ impl ViewerApp {
 
     fn run_search(&mut self) {
         let text = self.search.trim().to_string();
-        if text.is_empty() {
+        let tag = self.tag_filter.trim().to_string();
+        if text.is_empty() && tag.is_empty() {
             self.search_results.clear();
             return;
         }
-        self.request(GraphQuery::Find { text });
+        self.request(GraphQuery::Find {
+            text,
+            tag: (!tag.is_empty()).then_some(tag),
+        });
     }
 
     /// Select `path` in the graph, expanding its ancestors one level at a time.
@@ -978,14 +988,42 @@ impl ViewerApp {
             let response = ui.add(
                 egui::TextEdit::singleline(&mut self.search)
                     .hint_text("search notes")
-                    .desired_width(180.0),
+                    .desired_width(150.0),
             );
             if response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+                self.run_search();
+            }
+            let tag = ui.add(
+                egui::TextEdit::singleline(&mut self.tag_filter)
+                    .hint_text("tag")
+                    .desired_width(90.0),
+            );
+            if tag.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
                 self.run_search();
             }
             if ui.button("Search").clicked() {
                 self.run_search();
             }
+        });
+        egui::CollapsingHeader::new("Edge relations").show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for relation in [
+                    EdgeRelation::RelatesTo,
+                    EdgeRelation::DependsOn,
+                    EdgeRelation::Implements,
+                    EdgeRelation::Calls,
+                    EdgeRelation::Supersedes,
+                ] {
+                    let mut shown = !self.hidden_relations.contains(&relation);
+                    if ui.checkbox(&mut shown, relation.as_str()).changed() {
+                        if shown {
+                            self.hidden_relations.remove(&relation);
+                        } else {
+                            self.hidden_relations.insert(relation);
+                        }
+                    }
+                }
+            });
         });
         if !self.search_results.is_empty() {
             let mut reveal = None;
@@ -1143,6 +1181,7 @@ impl eframe::App for ViewerApp {
                 &self.placements,
                 &self.edges,
                 self.selected.as_deref(),
+                &self.hidden_relations,
             );
             if let Some(path) = action.toggle {
                 // Expanding also focuses the branch, which dims the rest.
