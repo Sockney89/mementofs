@@ -30,6 +30,9 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 const DISCOVERY_FILE: &str = "daemon.json";
 const LOCK_FILE: &str = "LOCK";
+/// Budget for the diagnostic stats call: the full walk costs hundreds of ms
+/// at 100k+ nodes, so a tight timeout would misreport a healthy daemon.
+const STATS_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Version of the internal bridge/daemon IPC protocol.
 pub const IPC_PROTOCOL_VERSION: u16 = 1;
@@ -244,12 +247,7 @@ pub async fn stop(data_dir: &Path) -> Result<(), BoxError> {
 pub async fn status(data_dir: &Path) -> Value {
     let endpoint = Endpoint::for_data_dir(data_dir);
     let discovery = read_discovery(data_dir);
-    let stats = match tokio::time::timeout(
-        Duration::from_millis(250),
-        request_stats(&endpoint, None),
-    )
-    .await
-    {
+    let stats = match tokio::time::timeout(STATS_TIMEOUT, request_stats(&endpoint, None)).await {
         Ok(Ok(stats)) => Some(stats),
         _ => None,
     };
@@ -279,9 +277,7 @@ pub async fn status(data_dir: &Path) -> Value {
 pub async fn stats(data_dir: &Path, prefix: Option<&str>) -> Value {
     let endpoint = Endpoint::for_data_dir(data_dir);
     let mut value =
-        match tokio::time::timeout(Duration::from_millis(250), request_stats(&endpoint, prefix))
-            .await
-        {
+        match tokio::time::timeout(STATS_TIMEOUT, request_stats(&endpoint, prefix)).await {
             Ok(Ok(stats)) => stats,
             _ => offline_stats(data_dir, prefix),
         };
@@ -617,6 +613,29 @@ where
                                 "version": env!("CARGO_PKG_VERSION"),
                                 "nodes": store.store().len(),
                                 "namespace": namespace,
+                                "wal_bytes": store.wal_bytes(),
+                                "poisoned": store.is_poisoned(),
+                                "index_state": store.index_state(),
+                            }
+                        })
+                    };
+                    ipc::write_message(&mut writer, &reply.to_string()).await?;
+                    continue;
+                }
+                "mementofs/fingerprint" => {
+                    // O(1): what the viewer needs to notice a change, without
+                    // the full namespace walk that stats performs.
+                    let id = message.get("id").cloned().unwrap_or(Value::Null);
+                    let reply = {
+                        let store = shared.lock();
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "running": true,
+                                "pid": std::process::id(),
+                                "version": env!("CARGO_PKG_VERSION"),
+                                "nodes": store.store().len(),
                                 "wal_bytes": store.wal_bytes(),
                                 "poisoned": store.is_poisoned(),
                                 "index_state": store.index_state(),
@@ -1046,6 +1065,22 @@ mod tests {
         let reply: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(reply["id"], 7);
         assert_eq!(reply["result"]["groups"][0]["path"], "/projects/a");
+
+        // The O(1) fingerprint the viewer polls shares the same connection.
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "mementofs/fingerprint",
+            "params": {}
+        });
+        ipc::write_message(&mut reader.get_mut(), &request.to_string())
+            .await
+            .unwrap();
+        let line = ipc::read_message(&mut reader).await.unwrap().unwrap();
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(reply["id"], 8);
+        assert_eq!(reply["result"]["nodes"], 1);
+        assert!(reply["result"]["pid"].is_u64());
 
         // Closing the client ends the session.
         drop(reader);

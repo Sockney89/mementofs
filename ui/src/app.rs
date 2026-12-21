@@ -293,8 +293,8 @@ impl ViewerApp {
             app.log(format!("tray icon unavailable: {error}"));
         }
         // Prove the daemon is reachable before asking for graph data; the
-        // first Stats reply triggers the root level.
-        app.request(GraphQuery::Stats);
+        // first fingerprint reply triggers the root level.
+        app.request(GraphQuery::Fingerprint);
         app
     }
 
@@ -324,7 +324,7 @@ impl ViewerApp {
                 self.log("daemon start requested");
                 self.daemon = DaemonState::Checking;
                 self.starting_since = Some(Instant::now());
-                self.request(GraphQuery::Stats);
+                self.request(GraphQuery::Fingerprint);
             }
             Err(error) => {
                 self.log(format!("cannot start daemon: {error}"));
@@ -336,9 +336,29 @@ impl ViewerApp {
     fn retry_daemon(&mut self) {
         self.daemon = initial_daemon_state(&self.data_dir);
         if self.daemon == DaemonState::Checking {
-            self.request(GraphQuery::Stats);
+            self.request(GraphQuery::Fingerprint);
         }
         if !self.root_loaded {
+            self.request(GraphQuery::Level { prefix: None });
+        }
+    }
+
+    /// Track the daemon identity/size and reload when it changes.
+    fn note_fingerprint(&mut self, pid: u64, nodes: u64, wal_bytes: u64) {
+        let fingerprint = (pid, nodes, wal_bytes);
+        if self
+            .fingerprint
+            .is_some_and(|previous| previous != fingerprint)
+        {
+            self.log("store changed; refreshing the graph");
+            self.invalidate_and_reload();
+        }
+        self.fingerprint = Some(fingerprint);
+    }
+
+    /// Load the root level once the daemon has answered.
+    fn ensure_root_level(&mut self) {
+        if !self.root_loaded && !self.pending.contains(&CacheKey::Level(None)) {
             self.request(GraphQuery::Level { prefix: None });
         }
     }
@@ -626,6 +646,17 @@ impl ViewerApp {
                     self.daemon = DaemonState::Running;
                     self.search_results = nodes;
                 }
+                GraphReply::Fingerprint {
+                    pid,
+                    nodes,
+                    wal_bytes,
+                    ..
+                } => {
+                    self.daemon = DaemonState::Running;
+                    self.starting_since = None;
+                    self.note_fingerprint(pid, nodes, wal_bytes);
+                    self.ensure_root_level();
+                }
                 GraphReply::Stats {
                     nodes,
                     wal_bytes,
@@ -650,19 +681,8 @@ impl ViewerApp {
                     });
                     self.daemon_uptime_secs = mementofs::daemon::read_discovery(&self.data_dir)
                         .map(|discovery| (mementofs::unix_now() - discovery.started_at).max(0));
-                    let fingerprint = (pid, nodes, wal_bytes);
-                    if self
-                        .fingerprint
-                        .is_some_and(|previous| previous != fingerprint)
-                    {
-                        self.log("store changed; refreshing the graph");
-                        self.invalidate_and_reload();
-                    }
-                    self.fingerprint = Some(fingerprint);
-                    // The daemon answers: load the root level once.
-                    if !self.root_loaded && !self.pending.contains(&CacheKey::Level(None)) {
-                        self.request(GraphQuery::Level { prefix: None });
-                    }
+                    self.note_fingerprint(pid, nodes, wal_bytes);
+                    self.ensure_root_level();
                 }
                 GraphReply::Failed { query, error } => {
                     if let Some(key) = CacheKey::for_query(&query) {
@@ -691,7 +711,7 @@ impl ViewerApp {
             POLL_INTERVAL
         };
         if !self.maintenance_running && self.last_poll.elapsed() >= interval {
-            self.request(GraphQuery::Stats);
+            self.request(GraphQuery::Fingerprint);
             self.last_poll = Instant::now();
         }
         if let Some(since) = self.starting_since
@@ -800,7 +820,11 @@ impl ViewerApp {
 
     fn daemon_panel(&mut self, ui: &mut egui::Ui) {
         let uptime = self.daemon_uptime_secs;
+        let mut refresh = false;
         egui::CollapsingHeader::new("Daemon").show(ui, |ui| {
+            if ui.button("Refresh stats").clicked() {
+                refresh = true;
+            }
             let Some(stats) = &self.daemon_stats else {
                 ui.weak("No stats yet.");
                 return;
@@ -841,6 +865,9 @@ impl ViewerApp {
                     ui.end_row();
                 });
         });
+        if refresh {
+            self.request(GraphQuery::Stats);
+        }
     }
 
     fn archive_panel(&mut self, ui: &mut egui::Ui) {

@@ -35,7 +35,7 @@ impl CacheKey {
             }),
             GraphQuery::Node { path } => Some(Self::Node(path.clone())),
             GraphQuery::Find { text } => Some(Self::Find(text.clone())),
-            GraphQuery::Stats => None,
+            GraphQuery::Fingerprint | GraphQuery::Stats => None,
         }
     }
 }
@@ -51,7 +51,7 @@ impl GraphReply {
             }),
             Self::Node { path, .. } => Some(CacheKey::Node(path.clone())),
             Self::Search { text, .. } => Some(CacheKey::Find(text.clone())),
-            Self::Stats { .. } | Self::Failed { .. } => None,
+            Self::Stats { .. } | Self::Fingerprint { .. } | Self::Failed { .. } => None,
         }
     }
 }
@@ -115,6 +115,7 @@ pub fn reply_bytes(reply: &GraphReply) -> usize {
                     .sum::<usize>()
         }
         GraphReply::Stats { .. } => 64,
+        GraphReply::Fingerprint { .. } => 64,
         GraphReply::Failed { error, .. } => error.len(),
     }
 }

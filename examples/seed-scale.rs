@@ -64,9 +64,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for i in 0..nodes {
         store.write(input_for(i), now + i as i64)?;
         if i % 25 == 24 {
+            let source = path_for(i);
+            let target = path_for(i - 1);
             store.link(
-                &path_for(i),
-                &path_for(i - 1),
+                source.as_str(),
+                target.as_str(),
                 EdgeRelation::RelatesTo,
                 false,
                 now + i as i64,
@@ -113,7 +115,7 @@ fn input_for(i: usize) -> WriteInput {
         + &format!(" note-{i}");
 
     WriteInput::new(
-        &path_for(i),
+        path_for(i),
         format!("Scale note {i}"),
         format!(
             "Scale summary {i} for project {}: token validation, storage and retrieval notes.",

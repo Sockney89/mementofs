@@ -24,7 +24,9 @@ pub enum GraphQuery {
     Node { path: String },
     /// Header-only search over the note index.
     Find { text: String },
-    /// Daemon identity and size, polled to invalidate caches.
+    /// O(1) daemon identity and size, polled to invalidate caches.
+    Fingerprint,
+    /// Full namespace statistics, requested on demand.
     Stats,
 }
 
@@ -43,6 +45,7 @@ impl GraphQuery {
             ),
             Self::Node { path } => ("mementofs/graph/node", json!({ "path": path })),
             Self::Find { text } => ("mementofs/graph/find", json!({ "query": text })),
+            Self::Fingerprint => ("mementofs/fingerprint", json!({})),
             Self::Stats => ("mementofs/stats", json!({})),
         }
     }
@@ -79,6 +82,13 @@ pub enum GraphReply {
     Search {
         text: String,
         nodes: Vec<NodeSummary>,
+    },
+    Fingerprint {
+        pid: u64,
+        version: String,
+        nodes: u64,
+        wal_bytes: u64,
+        index_state: String,
     },
     Stats {
         pid: u64,
@@ -166,6 +176,21 @@ impl GraphReply {
                     nodes,
                 })
             }
+            GraphQuery::Fingerprint => Ok(Self::Fingerprint {
+                pid: result.get("pid").and_then(Value::as_u64).unwrap_or(0),
+                version: result
+                    .get("version")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                nodes: result.get("nodes").and_then(Value::as_u64).unwrap_or(0),
+                wal_bytes: result.get("wal_bytes").and_then(Value::as_u64).unwrap_or(0),
+                index_state: result
+                    .get("index_state")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown")
+                    .to_string(),
+            }),
             GraphQuery::Stats => {
                 let namespace = result.get("namespace");
                 let count = |key: &str| {
