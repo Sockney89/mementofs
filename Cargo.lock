@@ -3101,8 +3101,10 @@ name = "mementofs-ui"
 version = "0.1.0"
 dependencies = [
  "eframe",
+ "fs4",
  "mementofs",
  "serde_json",
+ "tempfile",
  "tokio",
  "tray-icon",
 ]

@@ -10,19 +10,32 @@ use std::mem::size_of;
 use mementofs::model::MemoryNode;
 use mementofs::store::{GraphEdge, GraphGroup, NodeSummary};
 
-use crate::graph::{GraphReply, NodeDetail};
+use crate::graph::{GraphQuery, GraphReply, NodeDetail};
 
 /// Identity of a cached graph response.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum CacheKey {
     Level(Option<String>),
-    #[allow(dead_code)] // paged and node lookups arrive with the canvas
     Nodes {
         prefix: String,
         cursor: Option<String>,
     },
-    #[allow(dead_code)] // paged and node lookups arrive with the canvas
     Node(String),
+}
+
+impl CacheKey {
+    /// Cache identity of a query, or `None` when its replies are not cached.
+    pub fn for_query(query: &GraphQuery) -> Option<Self> {
+        match query {
+            GraphQuery::Level { prefix } => Some(Self::Level(prefix.clone())),
+            GraphQuery::Nodes { prefix, cursor, .. } => Some(Self::Nodes {
+                prefix: prefix.clone(),
+                cursor: cursor.clone(),
+            }),
+            GraphQuery::Node { path } => Some(Self::Node(path.clone())),
+            GraphQuery::Stats => None,
+        }
+    }
 }
 
 impl GraphReply {

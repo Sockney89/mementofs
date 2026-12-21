@@ -1,7 +1,7 @@
 //! The viewer window: tray integration, graph state and panels.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
@@ -26,10 +26,122 @@ const CACHE_BUDGET: usize = 64 * 1024 * 1024;
 const MAX_VISIBLE_GROUPS: usize = 1_000;
 const MAX_EDGES: usize = 4_000;
 
+/// Held for the process lifetime: a second viewer exits instead of adding a
+/// second window and tray icon.
+pub struct InstanceLock {
+    _file: std::fs::File,
+}
+
+/// Try to become the single UI instance for `data_dir`.
+pub fn acquire_instance_lock(data_dir: &std::path::Path) -> Option<InstanceLock> {
+    std::fs::create_dir_all(data_dir).ok()?;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(data_dir.join("ui.lock"))
+        .ok()?;
+    fs4::FileExt::try_lock(&file).ok()?;
+    Some(InstanceLock { _file: file })
+}
+
+/// What the UI knows about the daemon behind the graph RPCs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DaemonState {
+    Checking,
+    Running,
+    NotRunning,
+    Incompatible(String),
+    Unreachable(String),
+}
+
+/// Classify a failed graph request from its error text.
+fn daemon_state_for_error(error: &str) -> DaemonState {
+    if error.contains("Method not found") {
+        DaemonState::Incompatible(
+            "the running daemon is older than this viewer (graph RPCs missing)".to_string(),
+        )
+    } else if error.contains("os error 2")
+        || error.contains("cannot find the file")
+        || error.contains("No such file")
+        || error.contains("refused")
+    {
+        DaemonState::NotRunning
+    } else {
+        DaemonState::Unreachable(error.to_string())
+    }
+}
+
+/// Protocol check against the discovery file, before connecting.
+fn initial_daemon_state(data_dir: &Path) -> DaemonState {
+    match mementofs::daemon::read_discovery(data_dir) {
+        Some(discovery) if discovery.protocol != mementofs::daemon::IPC_PROTOCOL_VERSION => {
+            DaemonState::Incompatible(format!(
+                "daemon protocol {} does not match this viewer ({})",
+                discovery.protocol,
+                mementofs::daemon::IPC_PROTOCOL_VERSION
+            ))
+        }
+        _ => DaemonState::Checking,
+    }
+}
+
+/// Locate the MementoFS executable for the daemon launch.
+fn daemon_binary() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("MEMENTOFS_BIN") {
+        return Some(PathBuf::from(path));
+    }
+    let exe_name = if cfg!(windows) {
+        "mementofs.exe"
+    } else {
+        "mementofs"
+    };
+    if let Ok(current) = std::env::current_exe()
+        && let Some(sibling) = current.parent().map(|dir| dir.join(exe_name))
+        && sibling.is_file()
+    {
+        return Some(sibling);
+    }
+    std::env::var_os("PATH").and_then(|paths| {
+        std::env::split_paths(&paths)
+            .map(|dir| dir.join(exe_name))
+            .find(|candidate| candidate.is_file())
+    })
+}
+
+/// Spawn the daemon detached, logging to the data directory.
+fn start_daemon(data_dir: &Path) -> Result<(), String> {
+    let binary = daemon_binary()
+        .ok_or_else(|| "cannot find the mementofs executable; set MEMENTOFS_BIN".to_string())?;
+    let mut command = std::process::Command::new(binary);
+    command
+        .arg("daemon")
+        .arg("--data-dir")
+        .arg(data_dir)
+        .arg("--log-file")
+        .arg(data_dir.join("daemon.log"))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
 /// The viewer window and its tray icon.
 pub struct ViewerApp {
     /// Kept alive for the lifetime of the app; dropping it removes the icon.
     _tray: Option<TrayIcon>,
+    /// Kept alive for the lifetime of the process; a second viewer exits.
+    _instance: InstanceLock,
     menu_events: Receiver<MenuEvent>,
     show_id: MenuId,
     quit_id: MenuId,
@@ -42,6 +154,13 @@ pub struct ViewerApp {
     /// Daemon identity + size fingerprint; a change clears the cache.
     fingerprint: Option<(u64, u64, u64)>,
     last_poll: Instant,
+    daemon: DaemonState,
+    /// Set while a daemon start is being awaited.
+    starting_since: Option<Instant>,
+    started: Instant,
+    log: VecDeque<String>,
+    /// Queries queued or in flight, for the loading indicator.
+    pending: HashSet<CacheKey>,
 
     visible: BTreeMap<String, VisibleGroup>,
     placements: BTreeMap<String, layout::Placement>,
@@ -65,7 +184,11 @@ struct DetailState {
 }
 
 impl ViewerApp {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        data_dir: PathBuf,
+        instance: InstanceLock,
+    ) -> Self {
         let ctx = cc.egui_ctx.clone();
         let (sender, menu_events) = channel();
         // The handler runs on the platform event-loop thread. Waking egui
@@ -86,18 +209,20 @@ impl ViewerApp {
             .with_menu(Box::new(menu))
             .with_icon(tray_icon())
             .with_tooltip("MementoFS graph viewer")
-            .build()
-            .ok();
+            .build();
+        let tray_error = tray.as_ref().err().map(ToString::to_string);
+        let tray = tray.ok();
 
-        let data_dir = resolve_data_dir();
         let endpoint = Endpoint::for_data_dir(&data_dir);
         let repaint = cc.egui_ctx.clone();
         let client = GraphClient::spawn(IpcTransport::new(endpoint), move || {
             repaint.request_repaint()
         });
 
-        let app = Self {
+        let daemon = initial_daemon_state(&data_dir);
+        let mut app = Self {
             _tray: tray,
+            _instance: instance,
             menu_events,
             show_id: show.id().clone(),
             quit_id: quit.id().clone(),
@@ -108,6 +233,11 @@ impl ViewerApp {
             status: "loading root level".to_string(),
             fingerprint: None,
             last_poll: Instant::now(),
+            daemon,
+            starting_since: None,
+            started: Instant::now(),
+            log: VecDeque::new(),
+            pending: HashSet::new(),
             visible: BTreeMap::new(),
             placements: BTreeMap::new(),
             edges: Vec::new(),
@@ -118,20 +248,69 @@ impl ViewerApp {
             detail: None,
             canvas: Canvas::default(),
         };
-        app.client.request(GraphQuery::Level { prefix: None });
+        if let Some(error) = tray_error {
+            app.log(format!("tray icon unavailable: {error}"));
+        }
+        app.request(GraphQuery::Level { prefix: None });
         app
+    }
+
+    fn log(&mut self, message: impl Into<String>) {
+        const MAX_LOG: usize = 100;
+        if self.log.len() == MAX_LOG {
+            self.log.pop_front();
+        }
+        self.log.push_back(format!(
+            "[{:>6.1}s] {}",
+            self.started.elapsed().as_secs_f32(),
+            message.into()
+        ));
+    }
+
+    /// Queue a query and remember it for the loading indicator.
+    fn request(&mut self, query: GraphQuery) {
+        if let Some(key) = CacheKey::for_query(&query) {
+            self.pending.insert(key);
+        }
+        self.client.request(query);
+    }
+
+    fn start_daemon(&mut self) {
+        match start_daemon(&self.data_dir) {
+            Ok(()) => {
+                self.log("daemon start requested");
+                self.daemon = DaemonState::Checking;
+                self.starting_since = Some(Instant::now());
+                self.request(GraphQuery::Stats);
+            }
+            Err(error) => {
+                self.log(format!("cannot start daemon: {error}"));
+                self.daemon = DaemonState::Unreachable(error);
+            }
+        }
+    }
+
+    fn retry_daemon(&mut self) {
+        self.daemon = initial_daemon_state(&self.data_dir);
+        if self.daemon == DaemonState::Checking {
+            self.request(GraphQuery::Stats);
+        }
+        if !self.root_loaded {
+            self.request(GraphQuery::Level { prefix: None });
+        }
     }
 
     fn invalidate_and_reload(&mut self) {
         self.client.invalidate();
+        self.pending.clear();
         self.cache.clear();
         self.edges.clear();
         for prefix in std::mem::take(&mut self.expanded) {
-            self.client.request(GraphQuery::Level {
+            self.request(GraphQuery::Level {
                 prefix: Some(prefix),
             });
         }
-        self.client.request(GraphQuery::Level { prefix: None });
+        self.request(GraphQuery::Level { prefix: None });
     }
 
     /// Expand a group, or collapse it if it is already expanded.
@@ -154,7 +333,7 @@ impl ViewerApp {
             self.apply_level(Some(path), level, truncated_groups);
         } else {
             self.status = format!("loading {path}");
-            self.client.request(GraphQuery::Level { prefix: Some(path) });
+            self.request(GraphQuery::Level { prefix: Some(path) });
         }
     }
 
@@ -189,6 +368,7 @@ impl ViewerApp {
                         direct_nodes: group.direct_nodes,
                         last_updated: group.last_updated,
                         expanded,
+                        truncated: 0,
                         appeared: now,
                     });
                 }
@@ -198,6 +378,7 @@ impl ViewerApp {
             self.expanded.insert(prefix.clone());
             if let Some(group) = self.visible.get_mut(prefix) {
                 group.expanded = true;
+                group.truncated = truncated_groups;
             }
         }
 
@@ -313,6 +494,9 @@ impl ViewerApp {
     /// Drain worker replies; runs while the window is hidden too.
     fn pump(&mut self) {
         for reply in self.client.poll() {
+            if let Some(key) = reply.cache_key() {
+                self.pending.remove(&key);
+            }
             // Levels, pages and node details are cached; stats and failures
             // are ignored by the cache itself.
             self.cache.insert(reply.clone());
@@ -321,11 +505,17 @@ impl ViewerApp {
                     prefix,
                     level,
                     truncated_groups,
-                } => self.apply_level(prefix, level, truncated_groups),
+                } => {
+                    self.daemon = DaemonState::Running;
+                    self.starting_since = None;
+                    self.apply_level(prefix, level, truncated_groups);
+                }
                 GraphReply::Nodes { prefix, page, .. } => {
+                    self.daemon = DaemonState::Running;
                     self.page = Some(PageState { prefix, page });
                 }
                 GraphReply::Node { path, detail } => {
+                    self.daemon = DaemonState::Running;
                     self.detail = Some(DetailState { path, detail });
                 }
                 GraphReply::Stats {
@@ -334,16 +524,24 @@ impl ViewerApp {
                     pid,
                     ..
                 } => {
+                    self.daemon = DaemonState::Running;
+                    self.starting_since = None;
                     let fingerprint = (pid, nodes, wal_bytes);
                     if self
                         .fingerprint
                         .is_some_and(|previous| previous != fingerprint)
                     {
+                        self.log("store changed; refreshing the graph");
                         self.invalidate_and_reload();
                     }
                     self.fingerprint = Some(fingerprint);
                 }
                 GraphReply::Failed { query, error } => {
+                    if let Some(key) = CacheKey::for_query(&query) {
+                        self.pending.remove(&key);
+                    }
+                    self.log(format!("request failed: {error}"));
+                    self.daemon = daemon_state_for_error(&error);
                     self.status = format!("daemon unavailable: {error}");
                     if let GraphQuery::Level {
                         prefix: Some(prefix),
@@ -355,14 +553,58 @@ impl ViewerApp {
             }
         }
 
-        if self.last_poll.elapsed() >= POLL_INTERVAL {
-            self.client.request(GraphQuery::Stats);
+        // Poll the fingerprint, faster while a daemon start is awaited.
+        let interval = if self.starting_since.is_some() {
+            Duration::from_millis(500)
+        } else {
+            POLL_INTERVAL
+        };
+        if self.last_poll.elapsed() >= interval {
+            self.request(GraphQuery::Stats);
             self.last_poll = Instant::now();
+        }
+        if let Some(since) = self.starting_since
+            && since.elapsed() > Duration::from_secs(10)
+        {
+            self.log("daemon did not answer after start");
+            self.daemon = DaemonState::Unreachable("daemon did not answer after start".to_string());
+            self.starting_since = None;
         }
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
+            match self.daemon.clone() {
+                DaemonState::Running => {
+                    ui.colored_label(egui::Color32::from_rgb(0x69, 0xb8, 0x7a), "daemon running");
+                }
+                DaemonState::Checking => {
+                    ui.spinner();
+                    ui.label("checking daemon...");
+                }
+                DaemonState::NotRunning => {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(0xd0, 0x8a, 0x45),
+                        "daemon not running",
+                    );
+                    if ui.button("Start daemon").clicked() {
+                        self.start_daemon();
+                    }
+                }
+                DaemonState::Incompatible(message) => {
+                    ui.colored_label(egui::Color32::from_rgb(0xd0, 0x8a, 0x45), message);
+                }
+                DaemonState::Unreachable(message) => {
+                    ui.colored_label(egui::Color32::from_rgb(0xd1, 0x5b, 0x5b), message);
+                }
+            }
+            if ui.button("Retry").clicked() {
+                self.retry_daemon();
+            }
+            ui.separator();
+            if !self.pending.is_empty() {
+                ui.spinner();
+            }
             if ui.button("Reload").clicked() {
                 self.invalidate_and_reload();
             }
@@ -383,6 +625,20 @@ impl ViewerApp {
     }
 
     fn details(&mut self, ui: &mut egui::Ui) {
+        self.details_content(ui);
+        ui.separator();
+        egui::CollapsingHeader::new(format!("Log ({})", self.log.len())).show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .max_height(160.0)
+                .show(ui, |ui| {
+                    for line in &self.log {
+                        ui.monospace(line);
+                    }
+                });
+        });
+    }
+
+    fn details_content(&mut self, ui: &mut egui::Ui) {
         let Some(selected) = self.selected.clone() else {
             ui.weak("No group selected.");
             return;
@@ -397,7 +653,7 @@ impl ViewerApp {
             ui.small(format!("last updated {}", group.last_updated));
             ui.separator();
             if group.direct_nodes > 0 && ui.button("List notes").clicked() {
-                self.client.request(GraphQuery::Nodes {
+                self.request(GraphQuery::Nodes {
                     prefix: selected.clone(),
                     cursor: None,
                     limit: 100,
@@ -420,14 +676,14 @@ impl ViewerApp {
             if let Some(cursor) = &page.page.next_cursor
                 && ui.button("Next page").clicked()
             {
-                self.client.request(GraphQuery::Nodes {
+                self.request(GraphQuery::Nodes {
                     prefix: page.prefix.clone(),
                     cursor: Some(cursor.clone()),
                     limit: 100,
                 });
             }
             if let Some(path) = open {
-                self.client.request(GraphQuery::Node { path });
+                self.request(GraphQuery::Node { path });
             }
         }
 
@@ -473,7 +729,12 @@ impl eframe::App for ViewerApp {
 
         self.pump();
         // Keep the fingerprint poll alive while the window is idle.
-        ctx.request_repaint_after(POLL_INTERVAL);
+        let interval = if self.starting_since.is_some() {
+            Duration::from_millis(500)
+        } else {
+            POLL_INTERVAL
+        };
+        ctx.request_repaint_after(interval);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -508,7 +769,7 @@ impl eframe::App for ViewerApp {
 }
 
 /// `--data-dir` / `MEMENTOFS_DATA_DIR`, else the platform default.
-fn resolve_data_dir() -> PathBuf {
+pub fn resolve_data_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("MEMENTOFS_DATA_DIR") {
         return PathBuf::from(dir);
     }
@@ -540,4 +801,18 @@ fn tray_icon() -> tray_icon::Icon {
         }
     }
     tray_icon::Icon::from_rgba(rgba, SIZE, SIZE).expect("32x32 RGBA is a valid tray icon")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn instance_lock_is_exclusive() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = acquire_instance_lock(dir.path()).expect("first instance");
+        assert!(acquire_instance_lock(dir.path()).is_none());
+        drop(first);
+        assert!(acquire_instance_lock(dir.path()).is_some());
+    }
 }

@@ -17,6 +17,15 @@ mod graph;
 mod layout;
 
 fn main() -> eframe::Result<()> {
+    let data_dir = app::resolve_data_dir();
+    let Some(instance) = app::acquire_instance_lock(&data_dir) else {
+        eprintln!(
+            "mementofs-ui: another viewer is already running for {}",
+            data_dir.display()
+        );
+        return Ok(());
+    };
+
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("MementoFS Graph")
@@ -27,6 +36,6 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "mementofs-ui",
         options,
-        Box::new(|cc| Ok(Box::new(app::ViewerApp::new(cc)))),
+        Box::new(move |cc| Ok(Box::new(app::ViewerApp::new(cc, data_dir, instance)))),
     )
 }

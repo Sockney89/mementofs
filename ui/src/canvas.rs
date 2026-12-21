@@ -7,9 +7,7 @@
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-use eframe::egui::{
-    self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, Vec2,
-};
+use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, Vec2};
 use mementofs::model::EdgeRelation;
 
 use crate::layout::Placement;
@@ -33,6 +31,8 @@ pub struct VisibleGroup {
     pub direct_nodes: u32,
     pub last_updated: i64,
     pub expanded: bool,
+    /// Groups dropped from this level because of the group cap.
+    pub truncated: usize,
     /// When it entered the frontier, for the fade-in.
     pub appeared: Instant,
 }
@@ -121,10 +121,22 @@ impl Canvas {
         edges: &[VisibleEdge],
         selected: Option<&str>,
     ) -> CanvasAction {
-        let (rect, response) =
-            ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
+        let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, CornerRadius::ZERO, Color32::from_rgb(0x14, 0x16, 0x1b));
+        painter.rect_filled(
+            rect,
+            CornerRadius::ZERO,
+            Color32::from_rgb(0x14, 0x16, 0x1b),
+        );
+        if placements.is_empty() {
+            painter.text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                "No groups at this level",
+                FontId::proportional(14.0),
+                Color32::from_gray(0x88),
+            );
+        }
 
         if self.fit_requested && !placements.is_empty() {
             self.fit_requested = false;
@@ -390,9 +402,14 @@ impl Canvas {
     }
 
     fn draw_tooltip(&self, painter: &egui::Painter, pointer: Pos2, group: &VisibleGroup) {
+        let hidden = if group.truncated > 0 {
+            format!("\n+{} groups hidden", group.truncated)
+        } else {
+            String::new()
+        };
         let text = format!(
-            "{}\n{} in subtree, {} direct",
-            group.path, group.subtree_nodes, group.direct_nodes
+            "{}\n{} in subtree, {} direct{}",
+            group.path, group.subtree_nodes, group.direct_nodes, hidden
         );
         let galley = painter.layout_no_wrap(
             text,
@@ -424,7 +441,10 @@ fn group_fade(visible: &BTreeMap<String, VisibleGroup>, path: &str, now: Instant
 
 /// Last path segment, truncated for the label.
 fn short_label(path: &str) -> String {
-    let segment = path.rsplit('/').find(|segment| !segment.is_empty()).unwrap_or(path);
+    let segment = path
+        .rsplit('/')
+        .find(|segment| !segment.is_empty())
+        .unwrap_or(path);
     if segment.chars().count() > 24 {
         format!("{}...", segment.chars().take(21).collect::<String>())
     } else {

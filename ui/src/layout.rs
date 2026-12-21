@@ -28,7 +28,9 @@ pub fn radius(subtree_nodes: u32) -> f32 {
 
 /// Number of path segments below the root (`/projects/a` -> 2).
 pub fn depth(path: &str) -> usize {
-    path.split('/').filter(|segment| !segment.is_empty()).count()
+    path.split('/')
+        .filter(|segment| !segment.is_empty())
+        .count()
 }
 
 /// Parent directory of a path, if any.
@@ -51,13 +53,7 @@ pub fn place(nodes: &BTreeMap<String, u32>) -> BTreeMap<String, Placement> {
 
     let mut out = BTreeMap::new();
     let mut next_leaf = 0.0_f32;
-    place_children(
-        "",
-        &children,
-        nodes,
-        &mut next_leaf,
-        &mut out,
-    );
+    place_children("", &children, nodes, &mut next_leaf, &mut out);
     out
 }
 
@@ -113,12 +109,7 @@ mod tests {
 
     #[test]
     fn children_stack_and_parents_center() {
-        let placements = place(&tree(&[
-            ("/a", 10),
-            ("/a/x", 4),
-            ("/a/y", 6),
-            ("/b", 2),
-        ]));
+        let placements = place(&tree(&[("/a", 10), ("/a/x", 4), ("/a/y", 6), ("/b", 2)]));
 
         let a = &placements["/a"];
         let b = &placements["/b"];
@@ -133,7 +124,10 @@ mod tests {
     fn breadth_first_paths_are_stable() {
         let nodes = tree(&[("/z", 1), ("/a", 1), ("/m", 1)]);
         let placements = place(&nodes);
-        let ordered: Vec<f32> = placements.values().map(|placement| placement.pos.y).collect();
+        let ordered: Vec<f32> = placements
+            .values()
+            .map(|placement| placement.pos.y)
+            .collect();
         assert_eq!(ordered, vec![0.0, Y_SPACING, 2.0 * Y_SPACING]);
         assert_eq!(placements["/a"].pos.y, 0.0);
         assert_eq!(placements["/z"].pos.y, 2.0 * Y_SPACING);
