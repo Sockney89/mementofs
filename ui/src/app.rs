@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 use mementofs::ipc::Endpoint;
-use mementofs::store::{GraphLevel, NodePage};
+use mementofs::store::{GraphLevel, NodePage, NodeSummary};
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{TrayIcon, TrayIconBuilder};
 
@@ -170,6 +170,10 @@ pub struct ViewerApp {
     selected: Option<String>,
     page: Option<PageState>,
     detail: Option<DetailState>,
+    search: String,
+    search_results: Vec<NodeSummary>,
+    /// Path the search is trying to reveal by expanding its ancestors.
+    reveal: Option<String>,
     canvas: Canvas,
 }
 
@@ -246,6 +250,9 @@ impl ViewerApp {
             selected: None,
             page: None,
             detail: None,
+            search: String::new(),
+            search_results: Vec::new(),
+            reveal: None,
             canvas: Canvas::default(),
         };
         if let Some(error) = tray_error {
@@ -334,6 +341,63 @@ impl ViewerApp {
         } else {
             self.status = format!("loading {path}");
             self.request(GraphQuery::Level { prefix: Some(path) });
+        }
+    }
+
+    fn run_search(&mut self) {
+        let text = self.search.trim().to_string();
+        if text.is_empty() {
+            self.search_results.clear();
+            return;
+        }
+        self.request(GraphQuery::Find { text });
+    }
+
+    /// Select `path` in the graph, expanding its ancestors one level at a time.
+    fn reveal_path(&mut self, path: String) {
+        self.reveal = Some(path);
+        self.reveal_step();
+    }
+
+    fn reveal_step(&mut self) {
+        let Some(target) = self.reveal.clone() else {
+            return;
+        };
+
+        if self.visible.contains_key(&target) {
+            self.selected = Some(target.clone());
+            self.page = None;
+            self.detail = None;
+            if let Some(placement) = self.placements.get(&target) {
+                self.canvas.request_focus(egui::Rect::from_center_size(
+                    placement.pos,
+                    egui::vec2(160.0, 160.0),
+                ));
+            }
+            self.reveal = None;
+            return;
+        }
+
+        // Deepest visible ancestor decides the next step.
+        let mut node = target.as_str();
+        while let Some(parent) = layout::parent(node) {
+            if self.visible.contains_key(parent) {
+                if self.expanded.contains(parent) {
+                    self.status = format!("{target} is not in the visible level");
+                    self.reveal = None;
+                } else if !self
+                    .pending
+                    .contains(&CacheKey::Level(Some(parent.to_string())))
+                {
+                    self.toggle(parent.to_string());
+                }
+                return;
+            }
+            node = parent;
+        }
+
+        if !self.pending.contains(&CacheKey::Level(None)) {
+            self.request(GraphQuery::Level { prefix: None });
         }
     }
 
@@ -440,6 +504,7 @@ impl ViewerApp {
                 String::new()
             }
         );
+        self.reveal_step();
     }
 
     fn collapse(&mut self, path: &str) {
@@ -517,6 +582,10 @@ impl ViewerApp {
                 GraphReply::Node { path, detail } => {
                     self.daemon = DaemonState::Running;
                     self.detail = Some(DetailState { path, detail });
+                }
+                GraphReply::Search { nodes, .. } => {
+                    self.daemon = DaemonState::Running;
+                    self.search_results = nodes;
                 }
                 GraphReply::Stats {
                     nodes,
@@ -639,6 +708,35 @@ impl ViewerApp {
     }
 
     fn details_content(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            let response = ui.add(
+                egui::TextEdit::singleline(&mut self.search)
+                    .hint_text("search notes")
+                    .desired_width(180.0),
+            );
+            if response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+                self.run_search();
+            }
+            if ui.button("Search").clicked() {
+                self.run_search();
+            }
+        });
+        if !self.search_results.is_empty() {
+            let mut reveal = None;
+            for result in &self.search_results {
+                if ui
+                    .selectable_label(false, format!("{}  [{}]", result.title, result.path))
+                    .clicked()
+                {
+                    reveal = Some(result.path.clone());
+                }
+            }
+            if let Some(path) = reveal {
+                self.reveal_path(path);
+            }
+            ui.separator();
+        }
+
         let Some(selected) = self.selected.clone() else {
             ui.weak("No group selected.");
             return;
@@ -687,11 +785,34 @@ impl ViewerApp {
             }
         }
 
+        let mut reveal = None;
         if let Some(detail) = &self.detail {
             ui.separator();
             match &detail.detail {
                 NodeDetail::Found { node, rendered } => {
-                    ui.strong(format!("{}  [{}]", node.title, detail.path));
+                    ui.strong(node.title.clone());
+                    ui.monospace(node.path.clone());
+                    ui.horizontal_wrapped(|ui| {
+                        for tag in &node.tags {
+                            ui.small(format!("#{tag}"));
+                        }
+                    });
+                    let now = mementofs::unix_now();
+                    let expiry = match node.expires_at {
+                        Some(expires) => {
+                            format!("expires in {}h", (expires - now).max(0) / 3600)
+                        }
+                        None => "permanent".to_string(),
+                    };
+                    ui.small(format!(
+                        "tier {} · importance {:.2} · reads {} · {expiry}",
+                        node.ttl_tier.as_str(),
+                        node.base_importance,
+                        node.access_count
+                    ));
+                    if ui.button("Reveal in graph").clicked() {
+                        reveal = Some(node.path.clone());
+                    }
                     egui::ScrollArea::vertical().show(ui, |ui| {
                         ui.monospace(rendered);
                     });
@@ -703,6 +824,9 @@ impl ViewerApp {
                     ui.weak(format!("{}: expired", detail.path));
                 }
             }
+        }
+        if let Some(path) = reveal {
+            self.reveal_path(path);
         }
     }
 }

@@ -21,6 +21,7 @@ pub enum CacheKey {
         cursor: Option<String>,
     },
     Node(String),
+    Find(String),
 }
 
 impl CacheKey {
@@ -33,6 +34,7 @@ impl CacheKey {
                 cursor: cursor.clone(),
             }),
             GraphQuery::Node { path } => Some(Self::Node(path.clone())),
+            GraphQuery::Find { text } => Some(Self::Find(text.clone())),
             GraphQuery::Stats => None,
         }
     }
@@ -48,6 +50,7 @@ impl GraphReply {
                 cursor: cursor.clone(),
             }),
             Self::Node { path, .. } => Some(CacheKey::Node(path.clone())),
+            Self::Search { text, .. } => Some(CacheKey::Find(text.clone())),
             Self::Stats { .. } | Self::Failed { .. } => None,
         }
     }
@@ -99,6 +102,18 @@ pub fn reply_bytes(reply: &GraphReply) -> usize {
             NodeDetail::Found { node, rendered } => node_bytes(node) + rendered.len(),
             NodeDetail::NotFound | NodeDetail::Expired => 32,
         },
+        GraphReply::Search { nodes, text } => {
+            text.len()
+                + nodes
+                    .iter()
+                    .map(|summary| {
+                        size_of::<NodeSummary>()
+                            + summary.path.len()
+                            + summary.title.len()
+                            + tags_bytes(&summary.tags)
+                    })
+                    .sum::<usize>()
+        }
         GraphReply::Stats { .. } => 64,
         GraphReply::Failed { error, .. } => error.len(),
     }

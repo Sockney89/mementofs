@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite, BufReader, BufWriter};
 use tokio::sync::Notify;
 
+use crate::index::search::SearchQuery;
 use crate::index::vector::Embedder;
 use crate::ipc::{self, Endpoint, IpcListener, IpcStream};
 use crate::logging;
@@ -340,6 +341,13 @@ async fn request_stats(endpoint: &Endpoint, prefix: Option<&str>) -> io::Result<
     Ok(response.get("result").cloned().unwrap_or(Value::Null))
 }
 
+/// Error returned by a graph RPC, mapped to a JSON-RPC error code.
+#[derive(Debug)]
+enum GraphRpcError {
+    InvalidParams(String),
+    Internal(String),
+}
+
 /// Handle one read-only graph RPC against the store.
 ///
 /// This is the UI's only window into the graph: aggregates, one bounded page
@@ -350,14 +358,16 @@ fn graph_result(
     method: &str,
     params: &Value,
     now: i64,
-) -> Result<Value, String> {
+) -> Result<Value, GraphRpcError> {
     match method {
         "mementofs/graph/level" => {
             let prefix = match params.get("path_prefix") {
                 None | Some(Value::Null) => None,
                 Some(Value::String(prefix)) if prefix.starts_with('/') => Some(prefix.as_str()),
                 Some(_) => {
-                    return Err("path_prefix must be a string starting with '/'".to_string());
+                    return Err(GraphRpcError::InvalidParams(
+                        "path_prefix must be a string starting with '/'".to_string(),
+                    ));
                 }
             };
             let max_groups = params
@@ -389,7 +399,8 @@ fn graph_result(
                 }
             }
 
-            let mut value = serde_json::to_value(&level).map_err(|error| error.to_string())?;
+            let mut value = serde_json::to_value(&level)
+                .map_err(|error| GraphRpcError::Internal(error.to_string()))?;
             value["truncated_groups"] = json!(truncated);
             Ok(value)
         }
@@ -397,9 +408,13 @@ fn graph_result(
             let prefix = params
                 .get("path_prefix")
                 .and_then(Value::as_str)
-                .ok_or_else(|| "path_prefix is required".to_string())?;
+                .ok_or_else(|| {
+                    GraphRpcError::InvalidParams("path_prefix is required".to_string())
+                })?;
             if !prefix.starts_with('/') {
-                return Err("path_prefix must start with '/'".to_string());
+                return Err(GraphRpcError::InvalidParams(
+                    "path_prefix must start with '/'".to_string(),
+                ));
             }
             let limit = params
                 .get("limit")
@@ -408,17 +423,21 @@ fn graph_result(
             let cursor = match params.get("cursor") {
                 None | Some(Value::Null) => None,
                 Some(Value::String(cursor)) => Some(cursor.as_str()),
-                Some(_) => return Err("cursor must be a string".to_string()),
+                Some(_) => {
+                    return Err(GraphRpcError::InvalidParams(
+                        "cursor must be a string".to_string(),
+                    ));
+                }
             };
 
             let page = store.nodes_page(prefix, cursor, limit, now);
-            serde_json::to_value(&page).map_err(|error| error.to_string())
+            serde_json::to_value(&page).map_err(|error| GraphRpcError::Internal(error.to_string()))
         }
         "mementofs/graph/node" => {
             let path = params
                 .get("path")
                 .and_then(Value::as_str)
-                .ok_or_else(|| "path is required".to_string())?;
+                .ok_or_else(|| GraphRpcError::InvalidParams("path is required".to_string()))?;
 
             // `peek` renders the note without touching it: no access count,
             // no TTL extension and no WAL frame.
@@ -437,6 +456,74 @@ fn graph_result(
                 Some(ReadOutcome::Expired { .. }) => Ok(json!({ "status": "expired" })),
                 _ => Ok(json!({ "status": "not_found" })),
             }
+        }
+        "mementofs/graph/find" => {
+            let text = match params.get("query") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(text)) => Some(text.clone()),
+                Some(_) => {
+                    return Err(GraphRpcError::InvalidParams(
+                        "query must be a string".to_string(),
+                    ));
+                }
+            };
+            let tag = match params.get("tag") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(tag)) => Some(tag.clone()),
+                Some(_) => {
+                    return Err(GraphRpcError::InvalidParams(
+                        "tag must be a string".to_string(),
+                    ));
+                }
+            };
+            let prefix = match params.get("path_prefix") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(prefix)) if prefix.starts_with('/') => Some(prefix.clone()),
+                Some(_) => {
+                    return Err(GraphRpcError::InvalidParams(
+                        "path_prefix must be a string starting with '/'".to_string(),
+                    ));
+                }
+            };
+            if text.is_none() && tag.is_none() && prefix.is_none() {
+                return Err(GraphRpcError::InvalidParams(
+                    "query, tag or path_prefix is required".to_string(),
+                ));
+            }
+            let limit = params
+                .get("limit")
+                .and_then(Value::as_u64)
+                .map_or(25, |value| value.clamp(1, 25)) as usize;
+
+            let query = SearchQuery {
+                query: text,
+                tags_all: tag.into_iter().collect(),
+                path_prefix: prefix,
+                limit: Some(limit),
+                ..SearchQuery::default()
+            };
+            // Search is a read-only index lookup: no node is touched.
+            let hits = store
+                .search(&query, now)
+                .map_err(|error| GraphRpcError::Internal(error.to_string()))?;
+            let nodes: Vec<Value> = hits
+                .iter()
+                .map(|hit| {
+                    json!({
+                        "id": hit.node_id,
+                        "path": hit.path,
+                        "title": hit.title,
+                        "tags": hit.tags,
+                        "ttl_tier": hit.ttl_tier,
+                        "importance": hit.effective_importance,
+                        "updated_at": hit.updated_at,
+                        "expires_at": hit.ttl_remaining_secs
+                            .map(|remaining| now.saturating_add(remaining)),
+                        "superseded": hit.superseded_by.is_some(),
+                    })
+                })
+                .collect();
+            Ok(json!({ "nodes": nodes }))
         }
         _ => unreachable!("only mementofs/graph/* methods are dispatched here"),
     }
@@ -550,10 +637,15 @@ where
                             Ok(result) => {
                                 json!({ "jsonrpc": "2.0", "id": id, "result": result })
                             }
-                            Err(message) => json!({
+                            Err(GraphRpcError::InvalidParams(message)) => json!({
                                 "jsonrpc": "2.0",
                                 "id": id,
                                 "error": { "code": -32602, "message": message }
+                            }),
+                            Err(GraphRpcError::Internal(message)) => json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": { "code": -32000, "message": message }
                             }),
                         }
                     };
@@ -889,6 +981,20 @@ mod tests {
         )
         .unwrap();
         assert_eq!(missing["status"], "not_found");
+
+        let found = graph_result(
+            &mut store,
+            "mementofs/graph/find",
+            &json!({ "query": "demo" }),
+            now,
+        )
+        .unwrap();
+        assert!(
+            !found["nodes"].as_array().unwrap().is_empty(),
+            "search should find the seeded notes"
+        );
+        let invalid = graph_result(&mut store, "mementofs/graph/find", &json!({}), now);
+        assert!(matches!(invalid, Err(GraphRpcError::InvalidParams(_))));
 
         // Human browsing must not move access counts, TTLs or the WAL.
         assert_eq!(lifecycle(&store), before);

@@ -4,7 +4,7 @@
 //! summaries, or one node's detail. The viewer never asks for the whole graph.
 
 use mementofs::model::MemoryNode;
-use mementofs::store::{GraphLevel, NodePage};
+use mementofs::store::{GraphLevel, NodePage, NodeSummary};
 use serde_json::{Value, json};
 
 /// What the canvas asks the daemon for.
@@ -22,6 +22,8 @@ pub enum GraphQuery {
     /// One node's detail, read without touching it.
     #[allow(dead_code)] // requested by the detail-panel milestone
     Node { path: String },
+    /// Header-only search over the note index.
+    Find { text: String },
     /// Daemon identity and size, polled to invalidate caches.
     Stats,
 }
@@ -40,6 +42,7 @@ impl GraphQuery {
                 json!({ "path_prefix": prefix, "cursor": cursor, "limit": limit }),
             ),
             Self::Node { path } => ("mementofs/graph/node", json!({ "path": path })),
+            Self::Find { text } => ("mementofs/graph/find", json!({ "query": text })),
             Self::Stats => ("mementofs/stats", json!({})),
         }
     }
@@ -72,6 +75,10 @@ pub enum GraphReply {
     Node {
         path: String,
         detail: NodeDetail,
+    },
+    Search {
+        text: String,
+        nodes: Vec<NodeSummary>,
     },
     Stats {
         pid: u64,
@@ -139,6 +146,20 @@ impl GraphReply {
                 Ok(Self::Node {
                     path: path.clone(),
                     detail,
+                })
+            }
+            GraphQuery::Find { text } => {
+                let nodes = result
+                    .get("nodes")
+                    .cloned()
+                    .ok_or_else(|| "search response without nodes".to_string())
+                    .and_then(|nodes| {
+                        serde_json::from_value(nodes)
+                            .map_err(|error| format!("invalid search nodes: {error}"))
+                    })?;
+                Ok(Self::Search {
+                    text: text.clone(),
+                    nodes,
                 })
             }
             GraphQuery::Stats => Ok(Self::Stats {
