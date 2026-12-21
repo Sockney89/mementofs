@@ -17,6 +17,7 @@ mod cache;
 mod canvas;
 mod client;
 mod graph;
+mod history;
 mod layout;
 
 fn main() -> eframe::Result<()> {

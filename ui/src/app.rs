@@ -16,6 +16,7 @@ use crate::cache::{CacheKey, GraphCache};
 use crate::canvas::{Canvas, VisibleEdge, VisibleGroup};
 use crate::client::{GraphClient, IpcTransport};
 use crate::graph::{GraphQuery, GraphReply, NodeDetail};
+use crate::history::History;
 use crate::layout;
 
 /// How often the daemon fingerprint is polled for cache invalidation.
@@ -183,6 +184,7 @@ pub struct ViewerApp {
     search_results: Vec<NodeSummary>,
     /// Path the search is trying to reveal by expanding its ancestors.
     reveal: Option<String>,
+    history: History,
     canvas: Canvas,
 }
 
@@ -287,6 +289,7 @@ impl ViewerApp {
             search: String::new(),
             search_results: Vec::new(),
             reveal: None,
+            history: History::default(),
             canvas: Canvas::default(),
         };
         if let Some(error) = tray_error {
@@ -411,6 +414,9 @@ impl ViewerApp {
 
     /// Select `path` in the graph, expanding its ancestors one level at a time.
     fn reveal_path(&mut self, path: String) {
+        self.selected = Some(path.clone());
+        self.page = None;
+        self.detail = None;
         self.reveal = Some(path);
         self.reveal_step();
     }
@@ -783,6 +789,23 @@ impl ViewerApp {
             if !self.pending.is_empty() {
                 ui.spinner();
             }
+            let back = self.history.can_back();
+            let forward = self.history.can_forward();
+            if ui.add_enabled(back, egui::Button::new("Back")).clicked() {
+                let path = self.history.back().map(str::to_string);
+                if let Some(path) = path {
+                    self.reveal_path(path);
+                }
+            }
+            if ui
+                .add_enabled(forward, egui::Button::new("Forward"))
+                .clicked()
+            {
+                let path = self.history.forward().map(str::to_string);
+                if let Some(path) = path {
+                    self.reveal_path(path);
+                }
+            }
             if ui.button("Reload").clicked() {
                 self.invalidate_and_reload();
             }
@@ -975,6 +998,7 @@ impl ViewerApp {
                 }
             }
             if let Some(path) = reveal {
+                self.history.record(path.clone());
                 self.reveal_path(path);
             }
             ui.separator();
@@ -1069,6 +1093,7 @@ impl ViewerApp {
             }
         }
         if let Some(path) = reveal {
+            self.history.record(path.clone());
             self.reveal_path(path);
         }
     }
@@ -1121,10 +1146,12 @@ impl eframe::App for ViewerApp {
             );
             if let Some(path) = action.toggle {
                 // Expanding also focuses the branch, which dims the rest.
+                self.history.record(path.clone());
                 self.selected = Some(path.clone());
                 self.toggle(path);
             }
             if let Some(path) = action.select {
+                self.history.record(path.clone());
                 self.selected = Some(path);
                 self.page = None;
                 self.detail = None;
