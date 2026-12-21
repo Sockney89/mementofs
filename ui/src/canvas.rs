@@ -23,7 +23,7 @@ const MAX_LABELS: usize = 80;
 /// Opacity of branches outside the selected focus.
 const DIM_ALPHA: f32 = 0.22;
 /// Direction arrowheads need this much zoom to be legible.
-const ARROW_ZOOM: f32 = 0.8;
+const ARROW_ZOOM: f32 = 0.35;
 /// Seconds for a new group or edge to fade in.
 const FADE_SECS: f32 = 0.25;
 /// Time constant of the pan/zoom easing.
@@ -238,6 +238,7 @@ impl Canvas {
         };
         self.draw_edges(&painter, rect, &view);
         self.draw_groups(&painter, rect, &view);
+        self.draw_arrowheads(&painter, rect, &view);
         self.draw_legend(&painter, rect, &view);
 
         if let Some(pointer) = response.hover_pos()
@@ -360,22 +361,6 @@ impl Canvas {
                 * dim(&edge.source, view.selected).min(dim(&edge.target, view.selected));
             let color = relation_color(edge.relation).gamma_multiply(alpha);
             painter.line_segment([from, to], Stroke::new(width, color));
-
-            if self.transform.zoom >= ARROW_ZOOM {
-                let direction = (to - from).normalized();
-                let tip = to - direction * (target.radius * self.transform.zoom + 3.0).max(6.0);
-                let size = (7.0 * self.transform.zoom).clamp(5.0, 10.0);
-                let side = Vec2::new(-direction.y, direction.x) * size * 0.5;
-                painter.add(egui::Shape::convex_polygon(
-                    vec![
-                        tip,
-                        tip - direction * size + side,
-                        tip - direction * size - side,
-                    ],
-                    color,
-                    Stroke::NONE,
-                ));
-            }
         }
     }
 
@@ -459,7 +444,11 @@ impl Canvas {
     fn draw_legend(&self, painter: &egui::Painter, viewport: Rect, view: &View<'_>) {
         let entries: Vec<(EdgeRelation, String, f32)> = RELATIONS
             .iter()
-            .filter(|relation| view.edges.iter().any(|edge| edge.relation == **relation))
+            .filter(|relation| {
+                view.edges
+                    .iter()
+                    .any(|edge| edge.relation == **relation && edge.source != edge.target)
+            })
             .map(|relation| {
                 let hidden = view.hidden_relations.contains(relation);
                 (
@@ -511,6 +500,51 @@ impl Canvas {
         }
     }
 
+    /// Direction markers, drawn after the nodes so a circle never covers them.
+    fn draw_arrowheads(&self, painter: &egui::Painter, viewport: Rect, view: &View<'_>) {
+        let zoom = self.transform.zoom;
+        if zoom < ARROW_ZOOM {
+            return;
+        }
+        for edge in view.edges {
+            if edge.source == edge.target || view.hidden_relations.contains(&edge.relation) {
+                continue;
+            }
+            let (Some(source), Some(target)) = (
+                view.placements.get(&edge.source),
+                view.placements.get(&edge.target),
+            ) else {
+                continue;
+            };
+            let from = self.transform.to_screen(source.pos);
+            let to = self.transform.to_screen(target.pos);
+            if !Rect::from_two_pos(from, to).intersects(viewport) {
+                continue;
+            }
+            let span = to - from;
+            if span.length() < 24.0 {
+                continue;
+            }
+
+            let direction = span.normalized();
+            let tip = to - direction * (target.radius * zoom + 2.0).max(5.0);
+            let size = (9.0 * zoom).clamp(6.0, 14.0);
+            let side = Vec2::new(-direction.y, direction.x) * size * 0.5;
+            let alpha = 0.9
+                * fade(edge.appeared, view.now)
+                * dim(&edge.source, view.selected).min(dim(&edge.target, view.selected));
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    tip,
+                    tip - direction * size + side,
+                    tip - direction * size - side,
+                ],
+                relation_color(edge.relation).gamma_multiply(alpha),
+                Stroke::NONE,
+            ));
+        }
+    }
+
     fn draw_tooltip(&self, painter: &egui::Painter, pointer: Pos2, group: &VisibleGroup) {
         let hidden = if group.truncated > 0 {
             format!("\n+{} groups hidden", group.truncated)
@@ -548,13 +582,9 @@ fn in_focus(path: &str, selected: Option<&str>) -> bool {
     let Some(selected) = selected else {
         return true;
     };
-    path == selected || is_ancestor(path, selected) || is_ancestor(selected, path)
-}
-
-fn is_ancestor(candidate: &str, path: &str) -> bool {
-    path.len() > candidate.len()
-        && path.starts_with(candidate)
-        && path[candidate.len()..].starts_with('/')
+    path == selected
+        || crate::layout::is_ancestor(path, selected)
+        || crate::layout::is_ancestor(selected, path)
 }
 
 /// Opacity multiplier for a path outside the focus.

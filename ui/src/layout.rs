@@ -44,6 +44,13 @@ pub fn parent(path: &str) -> Option<&str> {
     (index > 0).then(|| &path[..index])
 }
 
+/// Whether `candidate` is a strict path ancestor of `path`.
+pub fn is_ancestor(candidate: &str, path: &str) -> bool {
+    path.len() > candidate.len()
+        && path.starts_with(candidate)
+        && path[candidate.len()..].starts_with('/')
+}
+
 /// Lay out `nodes` (path -> subtree size) around their nearest visible parents.
 pub fn place(nodes: &BTreeMap<String, u32>) -> BTreeMap<String, Placement> {
     let mut children: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -208,5 +215,8 @@ mod tests {
         assert_eq!(parent("/projects"), None);
         assert_eq!(depth("/projects/a"), 2);
         assert_eq!(depth("/"), 0);
+        assert!(is_ancestor("/projects", "/projects/a/b"));
+        assert!(!is_ancestor("/projects", "/projects-other"));
+        assert!(!is_ancestor("/projects", "/projects"));
     }
 }

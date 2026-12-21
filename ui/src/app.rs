@@ -62,7 +62,8 @@ enum DaemonState {
 fn daemon_state_for_error(error: &str) -> DaemonState {
     if error.contains("Method not found") {
         DaemonState::Incompatible(
-            "the running daemon is older than this viewer (graph RPCs missing)".to_string(),
+            "the running daemon is older than this viewer (viewer RPCs missing) - restart it from this build"
+                .to_string(),
         )
     } else if error.contains("os error 2")
         || error.contains("cannot find the file")
@@ -155,6 +156,8 @@ pub struct ViewerApp {
     status: String,
     /// Daemon identity + size fingerprint; a change clears the cache.
     fingerprint: Option<(u64, u64, u64)>,
+    /// The daemon does not know the fingerprint RPC; poll full stats instead.
+    fingerprint_fallback: bool,
     last_poll: Instant,
     daemon: DaemonState,
     /// Set while a daemon start is being awaited.
@@ -269,6 +272,7 @@ impl ViewerApp {
             cache: GraphCache::new(CACHE_BUDGET),
             status: "checking daemon".to_string(),
             fingerprint: None,
+            fingerprint_fallback: false,
             last_poll: Instant::now(),
             daemon,
             starting_since: None,
@@ -327,13 +331,23 @@ impl ViewerApp {
         self.client.request(query);
     }
 
+    /// The cheapest query that proves the daemon answers.
+    fn probe_query(&self) -> GraphQuery {
+        if self.fingerprint_fallback {
+            GraphQuery::Stats
+        } else {
+            GraphQuery::Fingerprint
+        }
+    }
+
     fn start_daemon(&mut self) {
         match start_daemon(&self.data_dir) {
             Ok(()) => {
                 self.log("daemon start requested");
                 self.daemon = DaemonState::Checking;
                 self.starting_since = Some(Instant::now());
-                self.request(GraphQuery::Fingerprint);
+                let probe = self.probe_query();
+                self.request(probe);
             }
             Err(error) => {
                 self.log(format!("cannot start daemon: {error}"));
@@ -345,7 +359,8 @@ impl ViewerApp {
     fn retry_daemon(&mut self) {
         self.daemon = initial_daemon_state(&self.data_dir);
         if self.daemon == DaemonState::Checking {
-            self.request(GraphQuery::Fingerprint);
+            let probe = self.probe_query();
+            self.request(probe);
         }
         if !self.root_loaded {
             self.request(GraphQuery::Level { prefix: None });
@@ -390,6 +405,21 @@ impl ViewerApp {
         if self.expanded.contains(&path) {
             self.collapse(&path);
             return;
+        }
+
+        // Keep one open branch per level: close expansions at the same or a
+        // shallower depth that are not ancestors of this node.
+        let depth = layout::depth(&path);
+        let closing: Vec<String> = self
+            .expanded
+            .iter()
+            .filter(|other| {
+                layout::depth(other.as_str()) <= depth && !layout::is_ancestor(other, &path)
+            })
+            .cloned()
+            .collect();
+        for other in closing {
+            self.collapse(&other);
         }
 
         let cached = self
@@ -704,6 +734,20 @@ impl ViewerApp {
                     if let Some(key) = CacheKey::for_query(&query) {
                         self.pending.remove(&key);
                     }
+
+                    // An older daemon may have the graph RPCs but not the
+                    // fingerprint: fall back to full stats instead of giving up.
+                    if matches!(&query, GraphQuery::Fingerprint)
+                        && error.contains("Method not found")
+                        && !self.fingerprint_fallback
+                    {
+                        self.fingerprint_fallback = true;
+                        self.log("daemon lacks mementofs/fingerprint; using mementofs/stats");
+                        self.daemon = DaemonState::Checking;
+                        self.request(GraphQuery::Stats);
+                        continue;
+                    }
+
                     if self.last_failure.as_deref() != Some(error.as_str()) {
                         self.log(format!("request failed: {error}"));
                     }
@@ -727,7 +771,8 @@ impl ViewerApp {
             POLL_INTERVAL
         };
         if !self.maintenance_running && self.last_poll.elapsed() >= interval {
-            self.request(GraphQuery::Fingerprint);
+            let probe = self.probe_query();
+            self.request(probe);
             self.last_poll = Instant::now();
         }
         if let Some(since) = self.starting_since
