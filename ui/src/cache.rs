@@ -16,10 +16,12 @@ use crate::graph::{GraphReply, NodeDetail};
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum CacheKey {
     Level(Option<String>),
+    #[allow(dead_code)] // paged and node lookups arrive with the canvas
     Nodes {
         prefix: String,
         cursor: Option<String>,
     },
+    #[allow(dead_code)] // paged and node lookups arrive with the canvas
     Node(String),
 }
 
