@@ -25,6 +25,9 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// and by test doubles in unit tests.
 pub trait GraphTransport: Send {
     fn call(&mut self, query: &GraphQuery) -> Result<GraphReply, String>;
+
+    /// Drop any cached connection; the next call reconnects.
+    fn reset(&mut self) {}
 }
 
 /// One NDJSON JSON-RPC connection to the daemon.
@@ -130,6 +133,10 @@ impl GraphTransport for IpcTransport {
             }
         })
     }
+
+    fn reset(&mut self) {
+        self.connection = None;
+    }
 }
 
 #[derive(Default)]
@@ -139,6 +146,8 @@ struct Shared {
     pending: HashSet<GraphQuery>,
     replies: VecDeque<GraphReply>,
     generation: u64,
+    /// Drop the transport's cached connection before the next call.
+    reset: bool,
     shutdown: bool,
 }
 
@@ -180,7 +189,8 @@ impl GraphClient {
         shared.replies.drain(..).collect()
     }
 
-    /// Drop queued work and discard replies still in flight.
+    /// Drop queued work, discard replies still in flight and reconnect on the
+    /// next request (the daemon may have restarted).
     pub fn invalidate(&self) {
         let (lock, condvar) = &*self.shared;
         let mut shared = lock.lock().unwrap();
@@ -188,6 +198,7 @@ impl GraphClient {
         shared.queue.clear();
         shared.pending.clear();
         shared.replies.clear();
+        shared.reset = true;
         condvar.notify_all();
     }
 }
@@ -212,7 +223,7 @@ fn worker_loop(
     wake: impl Fn(),
 ) {
     loop {
-        let (query, generation) = {
+        let (query, generation, reset) = {
             let (lock, condvar) = &*shared;
             let mut state = lock.lock().unwrap();
             while state.queue.is_empty() && !state.shutdown {
@@ -224,8 +235,12 @@ fn worker_loop(
             (
                 state.queue.pop_front().expect("non-empty"),
                 state.generation,
+                std::mem::take(&mut state.reset),
             )
         };
+        if reset {
+            transport.reset();
+        }
 
         let reply = transport
             .call(&query)
@@ -247,6 +262,7 @@ fn worker_loop(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc::{Receiver, Sender, channel};
 
     use mementofs::store::GraphLevel;
@@ -256,6 +272,7 @@ mod tests {
     /// Records calls and blocks each one until the test releases it.
     struct GatedTransport {
         calls: Arc<Mutex<Vec<GraphQuery>>>,
+        resets: Arc<AtomicUsize>,
         started: Sender<()>,
         release: Receiver<()>,
     }
@@ -274,6 +291,10 @@ mod tests {
                 truncated_groups: 0,
             })
         }
+
+        fn reset(&mut self) {
+            self.resets.fetch_add(1, Ordering::SeqCst);
+        }
     }
 
     struct Gated {
@@ -281,15 +302,18 @@ mod tests {
         release: Sender<()>,
         started: Receiver<()>,
         calls: Arc<Mutex<Vec<GraphQuery>>>,
+        resets: Arc<AtomicUsize>,
     }
 
     fn gated_client() -> Gated {
         let (started_tx, started_rx) = channel();
         let (release_tx, release_rx) = channel();
         let calls = Arc::new(Mutex::new(Vec::new()));
+        let resets = Arc::new(AtomicUsize::new(0));
         let client = GraphClient::spawn(
             GatedTransport {
                 calls: Arc::clone(&calls),
+                resets: Arc::clone(&resets),
                 started: started_tx,
                 release: release_rx,
             },
@@ -300,6 +324,7 @@ mod tests {
             release: release_tx,
             started: started_rx,
             calls,
+            resets,
         }
     }
 
@@ -320,6 +345,7 @@ mod tests {
             release,
             started,
             calls,
+            ..
         } = gated_client();
         let query = GraphQuery::Level {
             prefix: Some("/".to_string()),
@@ -342,6 +368,7 @@ mod tests {
             release,
             started,
             calls,
+            ..
         } = gated_client();
 
         client.request(GraphQuery::Level {
@@ -365,5 +392,38 @@ mod tests {
         );
         assert_eq!(calls.lock().unwrap().len(), 2);
         assert!(client.poll().is_empty());
+    }
+
+    #[test]
+    fn invalidate_reconnects_before_the_next_call() {
+        let Gated {
+            client,
+            release,
+            started,
+            resets,
+            ..
+        } = gated_client();
+
+        client.request(GraphQuery::Level {
+            prefix: Some("/a".to_string()),
+        });
+        started.recv().unwrap();
+        release.send(()).unwrap();
+        assert!(next_reply(&client).is_some());
+
+        client.invalidate();
+        assert_eq!(resets.load(Ordering::SeqCst), 0);
+
+        client.request(GraphQuery::Level {
+            prefix: Some("/b".to_string()),
+        });
+        started.recv().unwrap();
+        release.send(()).unwrap();
+        assert!(next_reply(&client).is_some());
+        assert_eq!(
+            resets.load(Ordering::SeqCst),
+            1,
+            "the transport must drop its cached connection after invalidate"
+        );
     }
 }

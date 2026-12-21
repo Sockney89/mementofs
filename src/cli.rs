@@ -30,7 +30,7 @@ use crate::ipc::{self, Endpoint, IpcStream};
 use crate::model::{EdgeRelation, MemoryNode, SECS_PER_DAY, TtlTier};
 use crate::scope::Scope;
 use crate::storage::{PersistentStore, StorageConfig};
-use crate::{archive, config::FileConfig, logging, maintenance, service};
+use crate::{config::FileConfig, logging, maintenance, service};
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
@@ -1649,74 +1649,25 @@ fn passphrase_from_env() -> Result<String, BoxError> {
 }
 
 fn run_export(data_dir: &Path, out: &Path, encrypt: bool) -> Result<(), BoxError> {
-    daemon::ensure_data_dir(data_dir)?;
-    let _lock = DataDirLock::acquire(data_dir)?;
-    let (store, _) = PersistentStore::open(StorageConfig::new(data_dir))?;
-
-    let state = store.store().export_state();
-    let vectors = store.vector_state();
-    let mut jsonl = Vec::new();
-    archive::export_jsonl(&state, &vectors, crate::unix_now(), &mut jsonl)?;
-    let bytes = if encrypt {
-        let passphrase = passphrase_from_env()?;
-        archive::encrypt_archive(&jsonl, &passphrase)?
+    let passphrase = if encrypt {
+        Some(passphrase_from_env()?)
     } else {
-        jsonl
+        None
     };
-
-    let mut tmp_name = out.as_os_str().to_os_string();
-    tmp_name.push(".tmp");
-    let tmp = PathBuf::from(tmp_name);
-    std::fs::write(&tmp, &bytes)?;
-    std::fs::rename(&tmp, out)?;
-
-    println!(
-        "{}",
-        json!({
-            "out": out.display().to_string(),
-            "nodes": state.nodes.len(),
-            "edges": state.edges.len(),
-            "pending": state.pending.len(),
-            "vectors": vectors.len(),
-            "encrypted": encrypt,
-            "bytes": bytes.len(),
-        })
-    );
+    let report = crate::backup::export(data_dir, out, passphrase.as_deref())?;
+    println!("{}", serde_json::to_value(&report)?);
     Ok(())
 }
 
 fn run_import(data_dir: &Path, input: &Path, force: bool) -> Result<(), BoxError> {
     let bytes = std::fs::read(input)?;
-    let plaintext = if archive::is_encrypted(&bytes) {
-        let passphrase = passphrase_from_env()?;
-        archive::decrypt_archive(&bytes, &passphrase)?
+    let passphrase = if crate::archive::is_encrypted(&bytes) {
+        Some(passphrase_from_env()?)
     } else {
-        bytes
+        None
     };
-    let imported = archive::import_jsonl(plaintext.as_slice())?;
-
-    daemon::ensure_data_dir(data_dir)?;
-    let _lock = DataDirLock::acquire(data_dir)?;
-    let (mut store, _) = PersistentStore::open(StorageConfig::new(data_dir))?;
-    if !force && !store.store().is_empty() {
-        return Err(
-            io::Error::other("data directory is not empty; pass --force to overwrite").into(),
-        );
-    }
-
-    let nodes = imported.store.nodes.len();
-    let edges = imported.store.edges.len();
-    let vectors = imported.vectors.len();
-    store.replace_state(imported.store, imported.vectors, crate::unix_now())?;
-    println!(
-        "{}",
-        json!({
-            "imported": input.display().to_string(),
-            "nodes": nodes,
-            "edges": edges,
-            "vectors": vectors,
-        })
-    );
+    let report = crate::backup::import(data_dir, input, passphrase.as_deref(), force)?;
+    println!("{}", serde_json::to_value(&report)?);
     Ok(())
 }
 

@@ -161,6 +161,15 @@ pub struct ViewerApp {
     log: VecDeque<String>,
     /// Queries queued or in flight, for the loading indicator.
     pending: HashSet<CacheKey>,
+    /// Last failure logged, so a repeating error logs once.
+    last_failure: Option<String>,
+    daemon_stats: Option<DaemonStats>,
+    daemon_uptime_secs: Option<i64>,
+    /// Archive maintenance runs on a worker thread; the receiver reports back.
+    maintenance_rx: Option<Receiver<Result<String, String>>>,
+    maintenance_running: bool,
+    passphrase: String,
+    confirm_import: Option<PathBuf>,
 
     visible: BTreeMap<String, VisibleGroup>,
     placements: BTreeMap<String, layout::Placement>,
@@ -185,6 +194,24 @@ struct PageState {
 struct DetailState {
     path: String,
     detail: NodeDetail,
+}
+
+/// Last reported daemon counters, display only.
+struct DaemonStats {
+    version: String,
+    pid: u64,
+    nodes: u64,
+    active_nodes: u64,
+    expired_nodes: u64,
+    superseded_nodes: u64,
+    wal_bytes: u64,
+    index_state: String,
+}
+
+/// One archive operation, run on a worker after the daemon is stopped.
+enum MaintenanceJob {
+    Export { out: PathBuf },
+    Import { input: PathBuf },
 }
 
 impl ViewerApp {
@@ -242,6 +269,13 @@ impl ViewerApp {
             started: Instant::now(),
             log: VecDeque::new(),
             pending: HashSet::new(),
+            last_failure: None,
+            daemon_stats: None,
+            daemon_uptime_secs: None,
+            maintenance_rx: None,
+            maintenance_running: false,
+            passphrase: String::new(),
+            confirm_import: None,
             visible: BTreeMap::new(),
             placements: BTreeMap::new(),
             edges: Vec::new(),
@@ -559,6 +593,9 @@ impl ViewerApp {
     /// Drain worker replies; runs while the window is hidden too.
     fn pump(&mut self) {
         for reply in self.client.poll() {
+            if !matches!(&reply, GraphReply::Failed { .. }) {
+                self.last_failure = None;
+            }
             if let Some(key) = reply.cache_key() {
                 self.pending.remove(&key);
             }
@@ -591,10 +628,26 @@ impl ViewerApp {
                     nodes,
                     wal_bytes,
                     pid,
-                    ..
+                    version,
+                    active_nodes,
+                    expired_nodes,
+                    superseded_nodes,
+                    index_state,
                 } => {
                     self.daemon = DaemonState::Running;
                     self.starting_since = None;
+                    self.daemon_stats = Some(DaemonStats {
+                        version,
+                        pid,
+                        nodes,
+                        active_nodes,
+                        expired_nodes,
+                        superseded_nodes,
+                        wal_bytes,
+                        index_state,
+                    });
+                    self.daemon_uptime_secs = mementofs::daemon::read_discovery(&self.data_dir)
+                        .map(|discovery| (mementofs::unix_now() - discovery.started_at).max(0));
                     let fingerprint = (pid, nodes, wal_bytes);
                     if self
                         .fingerprint
@@ -609,7 +662,9 @@ impl ViewerApp {
                     if let Some(key) = CacheKey::for_query(&query) {
                         self.pending.remove(&key);
                     }
-                    self.log(format!("request failed: {error}"));
+                    if self.last_failure.as_deref() != Some(error.as_str()) {
+                        self.log(format!("request failed: {error}"));
+                    }
                     self.daemon = daemon_state_for_error(&error);
                     self.status = format!("daemon unavailable: {error}");
                     if let GraphQuery::Level {
@@ -618,6 +673,7 @@ impl ViewerApp {
                     {
                         self.expanded.remove(&prefix);
                     }
+                    self.last_failure = Some(error);
                 }
             }
         }
@@ -628,7 +684,7 @@ impl ViewerApp {
         } else {
             POLL_INTERVAL
         };
-        if self.last_poll.elapsed() >= interval {
+        if !self.maintenance_running && self.last_poll.elapsed() >= interval {
             self.request(GraphQuery::Stats);
             self.last_poll = Instant::now();
         }
@@ -638,6 +694,33 @@ impl ViewerApp {
             self.log("daemon did not answer after start");
             self.daemon = DaemonState::Unreachable("daemon did not answer after start".to_string());
             self.starting_since = None;
+        }
+
+        // Archive maintenance runs off-thread; report its outcome once.
+        let outcome = self
+            .maintenance_rx
+            .as_ref()
+            .and_then(|receiver| match receiver.try_recv() {
+                Ok(result) => Some(result),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    Some(Err("maintenance worker vanished".to_string()))
+                }
+            });
+        if let Some(result) = outcome {
+            self.maintenance_rx = None;
+            self.maintenance_running = false;
+            match result {
+                Ok(message) => {
+                    self.status = message.clone();
+                    self.log(message);
+                    self.invalidate_and_reload();
+                }
+                Err(error) => {
+                    self.status = format!("maintenance failed: {error}");
+                    self.log(format!("maintenance failed: {error}"));
+                }
+            }
         }
     }
 
@@ -696,6 +779,8 @@ impl ViewerApp {
     fn details(&mut self, ui: &mut egui::Ui) {
         self.details_content(ui);
         ui.separator();
+        self.daemon_panel(ui);
+        self.archive_panel(ui);
         egui::CollapsingHeader::new(format!("Log ({})", self.log.len())).show(ui, |ui| {
             egui::ScrollArea::vertical()
                 .max_height(160.0)
@@ -705,6 +790,131 @@ impl ViewerApp {
                     }
                 });
         });
+    }
+
+    fn daemon_panel(&mut self, ui: &mut egui::Ui) {
+        let uptime = self.daemon_uptime_secs;
+        egui::CollapsingHeader::new("Daemon").show(ui, |ui| {
+            let Some(stats) = &self.daemon_stats else {
+                ui.weak("No stats yet.");
+                return;
+            };
+            egui::Grid::new("daemon_stats")
+                .num_columns(2)
+                .show(ui, |ui| {
+                    ui.label("version");
+                    ui.label(&stats.version);
+                    ui.end_row();
+                    ui.label("pid");
+                    ui.label(stats.pid.to_string());
+                    ui.end_row();
+                    if let Some(uptime) = uptime {
+                        ui.label("uptime");
+                        ui.label(format_duration(uptime));
+                        ui.end_row();
+                    }
+                    ui.label("nodes");
+                    ui.label(format!("{} ({} active)", stats.nodes, stats.active_nodes));
+                    ui.end_row();
+                    let expired = if stats.nodes > 0 {
+                        stats.expired_nodes as f64 * 100.0 / stats.nodes as f64
+                    } else {
+                        0.0
+                    };
+                    ui.label("expired");
+                    ui.label(format!("{} ({expired:.1}%)", stats.expired_nodes));
+                    ui.end_row();
+                    ui.label("superseded");
+                    ui.label(stats.superseded_nodes.to_string());
+                    ui.end_row();
+                    ui.label("WAL");
+                    ui.label(format!("{} KiB", stats.wal_bytes / 1024));
+                    ui.end_row();
+                    ui.label("index");
+                    ui.label(&stats.index_state);
+                    ui.end_row();
+                });
+        });
+    }
+
+    fn archive_panel(&mut self, ui: &mut egui::Ui) {
+        egui::CollapsingHeader::new("Archive").show(ui, |ui| {
+            ui.small("Import/export stops the daemon, then restarts it.");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.passphrase)
+                    .password(true)
+                    .hint_text("passphrase (optional)"),
+            );
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(!self.maintenance_running, egui::Button::new("Export..."))
+                    .clicked()
+                    && let Some(out) = rfd::FileDialog::new()
+                        .add_filter("MementoFS archive", &["jsonl", "enc"])
+                        .set_file_name("mementofs-export.jsonl")
+                        .save_file()
+                {
+                    self.start_maintenance(MaintenanceJob::Export { out });
+                }
+                if ui
+                    .add_enabled(!self.maintenance_running, egui::Button::new("Import..."))
+                    .clicked()
+                    && let Some(input) = rfd::FileDialog::new()
+                        .add_filter("MementoFS archive", &["jsonl", "enc"])
+                        .pick_file()
+                {
+                    self.confirm_import = Some(input);
+                }
+            });
+            if self.maintenance_running {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("archive operation in progress...");
+                });
+            }
+        });
+    }
+
+    fn start_maintenance(&mut self, job: MaintenanceJob) {
+        if self.maintenance_running {
+            return;
+        }
+        self.maintenance_running = true;
+        self.status = "maintenance: stopping daemon".to_string();
+        self.log("archive maintenance started");
+        // Drop queued graph work: the daemon is about to go away.
+        self.client.invalidate();
+        self.pending.clear();
+
+        let data_dir = self.data_dir.clone();
+        let passphrase = (!self.passphrase.is_empty()).then(|| self.passphrase.clone());
+        let (sender, receiver) = channel();
+        self.maintenance_rx = Some(receiver);
+        std::thread::spawn(move || {
+            let _ = sender.send(run_maintenance(&data_dir, job, passphrase));
+        });
+    }
+
+    fn import_confirmation(&mut self, ctx: &egui::Context) {
+        let Some(input) = self.confirm_import.clone() else {
+            return;
+        };
+        egui::Window::new("Replace all memories?")
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.label(format!("Import {}?", input.display()));
+                ui.label("The current graph is replaced. Export it first if you need a copy.");
+                ui.horizontal(|ui| {
+                    if ui.button("Replace all memories").clicked() {
+                        self.confirm_import = None;
+                        self.start_maintenance(MaintenanceJob::Import { input });
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.confirm_import = None;
+                    }
+                });
+            });
     }
 
     fn details_content(&mut self, ui: &mut egui::Ui) {
@@ -889,6 +1099,7 @@ impl eframe::App for ViewerApp {
                 self.detail = None;
             }
         });
+        self.import_confirmation(ui.ctx());
     }
 }
 
@@ -908,23 +1119,160 @@ pub fn resolve_data_dir() -> PathBuf {
     mementofs::default_data_dir().unwrap_or_default()
 }
 
-/// A simple generated tray icon, so the crate needs no binary asset yet.
-fn tray_icon() -> tray_icon::Icon {
-    const SIZE: u32 = 32;
-    let mut rgba = vec![0_u8; (SIZE * SIZE * 4) as usize];
-    let center = (SIZE as f32 - 1.0) / 2.0;
-    let radius = center - 2.0;
-    for y in 0..SIZE {
-        for x in 0..SIZE {
+/// A simple generated icon, so the crate needs no binary asset yet.
+fn icon_rgba(size: u32) -> Vec<u8> {
+    let mut rgba = vec![0_u8; (size * size * 4) as usize];
+    let center = (size as f32 - 1.0) / 2.0;
+    let radius = center - size as f32 * 0.06;
+    for y in 0..size {
+        for x in 0..size {
             let dx = x as f32 - center;
             let dy = y as f32 - center;
             if dx * dx + dy * dy <= radius * radius {
-                let offset = ((y * SIZE + x) * 4) as usize;
+                let offset = ((y * size + x) * 4) as usize;
                 rgba[offset..offset + 4].copy_from_slice(&[0x4f, 0x8f, 0xd8, 0xff]);
             }
         }
     }
-    tray_icon::Icon::from_rgba(rgba, SIZE, SIZE).expect("32x32 RGBA is a valid tray icon")
+    rgba
+}
+
+fn tray_icon() -> tray_icon::Icon {
+    const SIZE: u32 = 32;
+    tray_icon::Icon::from_rgba(icon_rgba(SIZE), SIZE, SIZE)
+        .expect("32x32 RGBA is a valid tray icon")
+}
+
+/// Window and taskbar icon, generated at runtime like the tray icon.
+pub fn window_icon() -> egui::IconData {
+    const SIZE: u32 = 64;
+    egui::IconData {
+        rgba: icon_rgba(SIZE),
+        width: SIZE,
+        height: SIZE,
+    }
+}
+
+/// Compact human duration, e.g. `2d 3h` or `17m`.
+fn format_duration(seconds: i64) -> String {
+    let days = seconds / 86_400;
+    let hours = seconds % 86_400 / 3_600;
+    let minutes = seconds % 3_600 / 60;
+    if days > 0 {
+        format!("{days}d {hours}h")
+    } else if hours > 0 {
+        format!("{hours}h {minutes}m")
+    } else {
+        format!("{minutes}m")
+    }
+}
+
+/// Stop the daemon, run one archive operation, restart the daemon.
+fn run_maintenance(
+    data_dir: &Path,
+    job: MaintenanceJob,
+    passphrase: Option<String>,
+) -> Result<String, String> {
+    // Ignore stop failures: if no daemon runs, the lock below is free anyway.
+    let _ = stop_daemon(data_dir);
+    wait_for_data_dir(data_dir)?;
+
+    let outcome = match job {
+        MaintenanceJob::Export { out } => {
+            mementofs::backup::export(data_dir, &out, passphrase.as_deref())
+                .map(|report| format!("exported {} nodes to {}", report.nodes, report.out))
+                .map_err(|error| error.to_string())
+        }
+        MaintenanceJob::Import { input } => {
+            mementofs::backup::import(data_dir, &input, passphrase.as_deref(), true)
+                .map(|report| format!("imported {} nodes from {}", report.nodes, report.imported))
+                .map_err(|error| error.to_string())
+        }
+    };
+
+    // Bring the daemon back even when the archive step failed, and wait until
+    // it answers before the UI reloads the graph.
+    let restart =
+        start_daemon(data_dir).and_then(|()| wait_for_daemon(data_dir, Duration::from_secs(10)));
+    match (outcome, restart) {
+        (Ok(message), Ok(())) => Ok(message),
+        (Err(error), _) => Err(error),
+        (Ok(message), Err(error)) => Err(format!(
+            "{message}, but the daemon did not restart: {error}"
+        )),
+    }
+}
+
+fn stop_daemon(data_dir: &Path) -> Result<(), String> {
+    let binary = daemon_binary()
+        .ok_or_else(|| "cannot find the mementofs executable; set MEMENTOFS_BIN".to_string())?;
+    let mut command = std::process::Command::new(binary);
+    command
+        .arg("daemon")
+        .arg("--stop")
+        .arg("--data-dir")
+        .arg(data_dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+        .status()
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+/// Wait until the restarted daemon accepts connections again.
+fn wait_for_daemon(data_dir: &Path, deadline: Duration) -> Result<(), String> {
+    let endpoint = Endpoint::for_data_dir(data_dir);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| error.to_string())?;
+    runtime.block_on(async {
+        let until = tokio::time::Instant::now() + deadline;
+        loop {
+            let attempt = tokio::time::timeout(
+                Duration::from_millis(200),
+                mementofs::ipc::connect(&endpoint),
+            )
+            .await;
+            if matches!(attempt, Ok(Ok(_))) {
+                return Ok(());
+            }
+            if tokio::time::Instant::now() >= until {
+                return Err("the daemon did not come back after restart".to_string());
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+}
+
+/// Wait until the daemon releases the data-directory lock.
+fn wait_for_data_dir(data_dir: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(data_dir).map_err(|error| error.to_string())?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match mementofs::daemon::DataDirLock::acquire(data_dir) {
+            Ok(lock) => {
+                drop(lock);
+                return Ok(());
+            }
+            Err(_) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(error) => {
+                return Err(format!(
+                    "the daemon did not release the data directory: {error}"
+                ));
+            }
+        }
+    }
 }
 
 #[cfg(test)]

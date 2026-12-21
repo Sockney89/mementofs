@@ -5,6 +5,7 @@
 //! search, [`storage`] makes it durable, and [`ipc`]/[`mcp`]/[`daemon`]/[`cli`]
 //! expose it to agent processes.
 
+pub mod backup;
 pub mod cli;
 pub mod contract;
 pub mod daemon;

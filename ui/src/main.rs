@@ -9,6 +9,9 @@
 //!   signal, not a UI one,
 //! - closing the window hides it to the system tray instead of exiting.
 
+// No console window for the release build; debug keeps it for logs.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod app;
 mod cache;
 mod canvas;
@@ -26,10 +29,14 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     };
 
+    // Start hidden when launched from autostart; the tray icon brings it back.
+    let start_hidden = std::env::args_os().any(|arg| arg.to_str() == Some("--minimized"));
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("MementoFS Graph")
-            .with_inner_size([1100.0, 720.0]),
+            .with_inner_size([1100.0, 720.0])
+            .with_icon(app::window_icon())
+            .with_visible(!start_hidden),
         ..Default::default()
     };
 

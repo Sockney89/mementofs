@@ -85,6 +85,10 @@ pub enum GraphReply {
         version: String,
         nodes: u64,
         wal_bytes: u64,
+        active_nodes: u64,
+        expired_nodes: u64,
+        superseded_nodes: u64,
+        index_state: String,
     },
     Failed {
         query: GraphQuery,
@@ -162,16 +166,33 @@ impl GraphReply {
                     nodes,
                 })
             }
-            GraphQuery::Stats => Ok(Self::Stats {
-                pid: result.get("pid").and_then(Value::as_u64).unwrap_or(0),
-                version: result
-                    .get("version")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-                nodes: result.get("nodes").and_then(Value::as_u64).unwrap_or(0),
-                wal_bytes: result.get("wal_bytes").and_then(Value::as_u64).unwrap_or(0),
-            }),
+            GraphQuery::Stats => {
+                let namespace = result.get("namespace");
+                let count = |key: &str| {
+                    namespace
+                        .and_then(|namespace| namespace.get(key))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0)
+                };
+                Ok(Self::Stats {
+                    pid: result.get("pid").and_then(Value::as_u64).unwrap_or(0),
+                    version: result
+                        .get("version")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    nodes: result.get("nodes").and_then(Value::as_u64).unwrap_or(0),
+                    wal_bytes: result.get("wal_bytes").and_then(Value::as_u64).unwrap_or(0),
+                    active_nodes: count("active_nodes"),
+                    expired_nodes: count("expired_nodes"),
+                    superseded_nodes: count("superseded_nodes"),
+                    index_state: result
+                        .get("index_state")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown")
+                        .to_string(),
+                })
+            }
         }
     }
 }
