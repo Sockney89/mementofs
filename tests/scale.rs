@@ -183,6 +183,31 @@ fn run_size(count: usize, adversarial: bool, persist: bool) {
         corpus.store.overview(Some(&corpus.topic_prefix), 30, NOW)
     });
 
+    // Graph viewer levels: aggregates plus folded edges. The root level is
+    // the worst case (whole store), the project level is what an expansion
+    // costs, and paging bounds leaf reads.
+    let graph_root = measure_us(3, || corpus.store.graph_level(None, NOW));
+    let graph_project = measure_us(3, || {
+        corpus.store.graph_level(Some(&corpus.project_prefix), NOW)
+    });
+    let graph_topic = measure_us(3, || {
+        corpus.store.graph_level(Some(&corpus.topic_prefix), NOW)
+    });
+    let graph_page = measure_us(5, || {
+        corpus
+            .store
+            .nodes_page(&corpus.project_prefix, None, 100, NOW)
+    });
+    let page_cursor = corpus
+        .store
+        .nodes_page(&corpus.project_prefix, None, 100, NOW)
+        .next_cursor;
+    let graph_page_next = measure_us(5, || {
+        corpus
+            .store
+            .nodes_page(&corpus.project_prefix, page_cursor.as_deref(), 100, NOW)
+    });
+
     let mut engine = SearchEngine::new(None);
     engine.rebuild(&corpus.store, Vec::new());
 
@@ -249,6 +274,11 @@ fn run_size(count: usize, adversarial: bool, persist: bool) {
         "overview_root_us": overview_root,
         "overview_project_us": overview_project,
         "overview_topic_us": overview_topic,
+        "graph_root_ms": graph_root / 1000.0,
+        "graph_project_ms": graph_project / 1000.0,
+        "graph_topic_ms": graph_topic / 1000.0,
+        "graph_page_us": graph_page,
+        "graph_page_next_us": graph_page_next,
         "search_rare_ms": search_rare / 1000.0,
         "search_common_ms": search_common / 1000.0,
         "search_multi_ms": search_multi / 1000.0,

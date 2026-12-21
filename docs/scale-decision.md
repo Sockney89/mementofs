@@ -152,3 +152,25 @@ background index (preferred) or a persisted index; if lazy alone is not enough, 
 (path/tag/edge maps) needs another pass.
 
 
+
+## Graph viewer levels (2026-12-21)
+
+First measurements of the UI-facing aggregate queries (`graph_level`, `nodes_page`)
+from the scale harness on the same machine (realistic corpus, medians):
+
+| Nodes | Root level | Project level | Topic level | Page (100) |
+|---:|---:|---:|---:|---:|
+| 10k | 2.9 ms | 0.16 ms | 0.005 ms | 47 us |
+| 100k | 21.4 ms | 0.33 ms | 0.011 ms | 63 us |
+| 1M | 384.6 ms | 4.3 ms | 0.19 ms | 63 us |
+
+Findings:
+
+1. Expanding one project is cheap at every size; paging is flat. The aggregate tree
+   does its job.
+2. The root fold is the outlier: it streams every node and edge, and at 1M it holds
+   the store mutex for ~385 ms. That stalls concurrent agents, and the viewer
+   re-requests the root after each store change.
+3. Recommendation: memoize graph levels per (prefix, store revision, coarse time
+   bucket) in the daemon before calling 1M interactive, and only build an
+   incremental edge aggregate if the memo is not enough.
