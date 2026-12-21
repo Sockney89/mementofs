@@ -1007,13 +1007,7 @@ impl ViewerApp {
         });
         egui::CollapsingHeader::new("Edge relations").show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                for relation in [
-                    EdgeRelation::RelatesTo,
-                    EdgeRelation::DependsOn,
-                    EdgeRelation::Implements,
-                    EdgeRelation::Calls,
-                    EdgeRelation::Supersedes,
-                ] {
+                for relation in crate::canvas::RELATIONS {
                     let mut shown = !self.hidden_relations.contains(&relation);
                     if ui.checkbox(&mut shown, relation.as_str()).changed() {
                         if shown {

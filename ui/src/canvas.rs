@@ -22,10 +22,21 @@ const COUNT_ZOOM: f32 = 0.9;
 const MAX_LABELS: usize = 80;
 /// Opacity of branches outside the selected focus.
 const DIM_ALPHA: f32 = 0.22;
+/// Direction arrowheads need this much zoom to be legible.
+const ARROW_ZOOM: f32 = 0.8;
 /// Seconds for a new group or edge to fade in.
 const FADE_SECS: f32 = 0.25;
 /// Time constant of the pan/zoom easing.
 const MOTION_TAU: f32 = 0.07;
+
+/// Every typed relation, in legend order.
+pub const RELATIONS: [EdgeRelation; 5] = [
+    EdgeRelation::RelatesTo,
+    EdgeRelation::DependsOn,
+    EdgeRelation::Implements,
+    EdgeRelation::Calls,
+    EdgeRelation::Supersedes,
+];
 
 /// A group currently on the canvas.
 #[derive(Debug, Clone, PartialEq)]
@@ -227,6 +238,7 @@ impl Canvas {
         };
         self.draw_edges(&painter, rect, &view);
         self.draw_groups(&painter, rect, &view);
+        self.draw_legend(&painter, rect, &view);
 
         if let Some(pointer) = response.hover_pos()
             && let Some(path) = self.hit_test(placements, pointer)
@@ -346,10 +358,24 @@ impl Canvas {
             let alpha = 0.65
                 * fade(edge.appeared, view.now)
                 * dim(&edge.source, view.selected).min(dim(&edge.target, view.selected));
-            painter.line_segment(
-                [from, to],
-                Stroke::new(width, relation_color(edge.relation).gamma_multiply(alpha)),
-            );
+            let color = relation_color(edge.relation).gamma_multiply(alpha);
+            painter.line_segment([from, to], Stroke::new(width, color));
+
+            if self.transform.zoom >= ARROW_ZOOM {
+                let direction = (to - from).normalized();
+                let tip = to - direction * (target.radius * self.transform.zoom + 3.0).max(6.0);
+                let size = (7.0 * self.transform.zoom).clamp(5.0, 10.0);
+                let side = Vec2::new(-direction.y, direction.x) * size * 0.5;
+                painter.add(egui::Shape::convex_polygon(
+                    vec![
+                        tip,
+                        tip - direction * size + side,
+                        tip - direction * size - side,
+                    ],
+                    color,
+                    Stroke::NONE,
+                ));
+            }
         }
     }
 
@@ -425,6 +451,62 @@ impl Canvas {
                 label,
                 FontId::proportional(size),
                 Color32::from_rgb(0xc9, 0xcf, 0xd9).gamma_multiply(alpha),
+            );
+        }
+    }
+
+    /// Relation key in the canvas corner, limited to relations on screen.
+    fn draw_legend(&self, painter: &egui::Painter, viewport: Rect, view: &View<'_>) {
+        let entries: Vec<(EdgeRelation, String, f32)> = RELATIONS
+            .iter()
+            .filter(|relation| view.edges.iter().any(|edge| edge.relation == **relation))
+            .map(|relation| {
+                let hidden = view.hidden_relations.contains(relation);
+                (
+                    *relation,
+                    format!(
+                        "{}{}",
+                        relation.as_str(),
+                        if hidden { " (hidden)" } else { "" }
+                    ),
+                    if hidden { 0.35 } else { 0.9 },
+                )
+            })
+            .collect();
+        if entries.is_empty() {
+            return;
+        }
+
+        let font = FontId::proportional(11.0);
+        let row_height = 16.0;
+        let padding = 6.0;
+        let width = entries
+            .iter()
+            .map(|(_, label, _)| label.len() as f32 * 6.2 + 24.0)
+            .fold(0.0, f32::max);
+        let height = entries.len() as f32 * row_height + padding * 2.0;
+        let origin = Pos2::new(viewport.left() + 10.0, viewport.bottom() - height - 10.0);
+        painter.rect_filled(
+            Rect::from_min_size(origin, Vec2::new(width, height)),
+            CornerRadius::same(4),
+            Color32::from_black_alpha(150),
+        );
+
+        for (index, (relation, label, alpha)) in entries.iter().enumerate() {
+            let y = origin.y + padding + index as f32 * row_height + row_height / 2.0;
+            painter.line_segment(
+                [
+                    Pos2::new(origin.x + padding, y),
+                    Pos2::new(origin.x + padding + 14.0, y),
+                ],
+                Stroke::new(2.0, relation_color(*relation).gamma_multiply(*alpha)),
+            );
+            painter.text(
+                Pos2::new(origin.x + padding + 20.0, y),
+                Align2::LEFT_CENTER,
+                label,
+                font.clone(),
+                Color32::from_gray(0xcf).gamma_multiply(*alpha),
             );
         }
     }
