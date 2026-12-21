@@ -15,9 +15,13 @@ use crate::layout::Placement;
 pub const MIN_ZOOM: f32 = 0.05;
 pub const MAX_ZOOM: f32 = 4.0;
 /// Labels are drawn only at or above this zoom.
-const LABEL_ZOOM: f32 = 0.55;
+const LABEL_ZOOM: f32 = 0.4;
 /// Counts inside nodes need more room than labels.
 const COUNT_ZOOM: f32 = 0.9;
+/// At most this many labels per frame, prioritised by subtree size.
+const MAX_LABELS: usize = 80;
+/// Opacity of branches outside the selected focus.
+const DIM_ALPHA: f32 = 0.22;
 /// Seconds for a new group or edge to fade in.
 const FADE_SECS: f32 = 0.25;
 /// Time constant of the pan/zoom easing.
@@ -47,6 +51,15 @@ pub struct VisibleEdge {
     pub level: String,
     /// When it entered the frontier, for the fade-in.
     pub appeared: Instant,
+}
+
+/// Immutable state one canvas frame draws from.
+struct View<'a> {
+    visible: &'a BTreeMap<String, VisibleGroup>,
+    edges: &'a [VisibleEdge],
+    placements: &'a BTreeMap<String, Placement>,
+    selected: Option<&'a str>,
+    now: Instant,
 }
 
 /// What the canvas wants the app to do after this frame.
@@ -202,8 +215,15 @@ impl Canvas {
             ui.ctx().request_repaint();
         }
 
-        self.draw_edges(&painter, rect, visible, edges, placements, now);
-        self.draw_groups(&painter, rect, visible, placements, selected, now);
+        let view = View {
+            visible,
+            edges,
+            placements,
+            selected,
+            now,
+        };
+        self.draw_edges(&painter, rect, &view);
+        self.draw_groups(&painter, rect, &view);
 
         if let Some(pointer) = response.hover_pos()
             && let Some(path) = self.hit_test(placements, pointer)
@@ -253,9 +273,12 @@ impl Canvas {
 
         let scale_x = padded.width() / bounds.width().max(1.0);
         let scale_y = padded.height() / bounds.height().max(1.0);
+        // At most halve the zoom in one step: a huge expansion should pan
+        // into view rather than jump to an unreadable scale.
         let zoom = scale_x
             .min(scale_y)
             .min(self.transform.zoom)
+            .max(self.transform.zoom * 0.5)
             .clamp(MIN_ZOOM, MAX_ZOOM);
         Some(Transform {
             zoom,
@@ -276,22 +299,14 @@ impl Canvas {
             .map(|(path, _)| path.clone())
     }
 
-    fn draw_edges(
-        &self,
-        painter: &egui::Painter,
-        viewport: Rect,
-        visible: &BTreeMap<String, VisibleGroup>,
-        edges: &[VisibleEdge],
-        placements: &BTreeMap<String, Placement>,
-        now: Instant,
-    ) {
+    fn draw_edges(&self, painter: &egui::Painter, viewport: Rect, view: &View<'_>) {
         // Containment first: a faint line from each group back to its parent
         // makes an expansion legible even when the child sits off-screen.
-        for (path, placement) in placements {
+        for (path, placement) in view.placements {
             let Some(parent) = crate::layout::parent(path) else {
                 continue;
             };
-            let Some(parent_placement) = placements.get(parent) else {
+            let Some(parent_placement) = view.placements.get(parent) else {
                 continue;
             };
             let from = self.transform.to_screen(parent_placement.pos);
@@ -299,17 +314,18 @@ impl Canvas {
             if !Rect::from_two_pos(from, to).intersects(viewport) {
                 continue;
             }
-            let alpha = group_fade(visible, path, now);
+            let alpha = group_fade(view.visible, path, view.now) * dim(path, view.selected);
             painter.line_segment(
                 [from, to],
                 Stroke::new(1.0, Color32::from_white_alpha((30.0 * alpha) as u8)),
             );
         }
 
-        for edge in edges {
-            let (Some(source), Some(target)) =
-                (placements.get(&edge.source), placements.get(&edge.target))
-            else {
+        for edge in view.edges {
+            let (Some(source), Some(target)) = (
+                view.placements.get(&edge.source),
+                view.placements.get(&edge.target),
+            ) else {
                 continue;
             };
             if edge.source == edge.target {
@@ -321,7 +337,9 @@ impl Canvas {
                 continue;
             }
             let width = (1.0 + (edge.count as f32).ln()) * self.transform.zoom.clamp(0.4, 1.6);
-            let alpha = 0.65 * fade(edge.appeared, now);
+            let alpha = 0.65
+                * fade(edge.appeared, view.now)
+                * dim(&edge.source, view.selected).min(dim(&edge.target, view.selected));
             painter.line_segment(
                 [from, to],
                 Stroke::new(width, relation_color(edge.relation).gamma_multiply(alpha)),
@@ -329,24 +347,17 @@ impl Canvas {
         }
     }
 
-    fn draw_groups(
-        &self,
-        painter: &egui::Painter,
-        viewport: Rect,
-        visible: &BTreeMap<String, VisibleGroup>,
-        placements: &BTreeMap<String, Placement>,
-        selected: Option<&str>,
-        now: Instant,
-    ) {
+    fn draw_groups(&self, painter: &egui::Painter, viewport: Rect, view: &View<'_>) {
         let zoom = self.transform.zoom;
-        for (path, placement) in placements {
+        let mut labels: Vec<(u32, Pos2, String, f32, f32)> = Vec::new();
+        for (path, placement) in view.placements {
             let center = self.transform.to_screen(placement.pos);
             let radius = (placement.radius * zoom).max(2.0);
             if !viewport.expand(radius + 60.0).contains(center) {
                 continue;
             }
-            let group = visible.get(path);
-            let alpha = group_fade(visible, path, now);
+            let group = view.visible.get(path);
+            let alpha = group_fade(view.visible, path, view.now) * dim(path, view.selected);
             let depth = crate::layout::depth(path);
             let fill = group_color(depth).gamma_multiply(alpha);
             painter.circle_filled(center, radius, fill);
@@ -354,12 +365,12 @@ impl Canvas {
                 center,
                 radius,
                 Stroke::new(
-                    if selected == Some(path.as_str()) {
+                    if view.selected == Some(path.as_str()) {
                         2.5
                     } else {
                         1.0
                     },
-                    if selected == Some(path.as_str()) {
+                    if view.selected == Some(path.as_str()) {
                         Color32::WHITE.gamma_multiply(alpha)
                     } else {
                         fill.gamma_multiply(0.6)
@@ -375,16 +386,14 @@ impl Canvas {
                 );
             }
 
-            if zoom >= LABEL_ZOOM {
-                let label = short_label(path);
-                let size = (12.0 * zoom).clamp(9.0, 16.0);
-                painter.text(
+            if zoom >= LABEL_ZOOM && in_focus(path, view.selected) {
+                labels.push((
+                    group.map_or(1, |group| group.subtree_nodes),
                     center + Vec2::new(radius + 6.0, 0.0),
-                    Align2::LEFT_CENTER,
-                    label,
-                    FontId::proportional(size),
-                    Color32::from_rgb(0xc9, 0xcf, 0xd9).gamma_multiply(alpha),
-                );
+                    short_label(path),
+                    (12.0 * zoom).clamp(9.0, 16.0),
+                    alpha,
+                ));
             }
             if zoom >= COUNT_ZOOM
                 && radius > 14.0
@@ -398,6 +407,19 @@ impl Canvas {
                     Color32::from_black_alpha((255.0 * alpha) as u8),
                 );
             }
+        }
+
+        // Label the most important nodes first and cap the total: on a dense
+        // level every label drawn means no label readable.
+        labels.sort_by_key(|(subtree, ..)| std::cmp::Reverse(*subtree));
+        for (_, pos, label, size, alpha) in labels.into_iter().take(MAX_LABELS) {
+            painter.text(
+                pos,
+                Align2::LEFT_CENTER,
+                label,
+                FontId::proportional(size),
+                Color32::from_rgb(0xc9, 0xcf, 0xd9).gamma_multiply(alpha),
+            );
         }
     }
 
@@ -430,6 +452,30 @@ impl Canvas {
 /// 0..1 fade-in progress of an item that appeared at `appeared`.
 fn fade(appeared: Instant, now: Instant) -> f32 {
     ((now - appeared).as_secs_f32() / FADE_SECS).clamp(0.0, 1.0)
+}
+
+/// Whether `path` is inside the selected focus: the selection itself, an
+/// ancestor or a descendant. Everything is in focus when nothing is selected.
+fn in_focus(path: &str, selected: Option<&str>) -> bool {
+    let Some(selected) = selected else {
+        return true;
+    };
+    path == selected || is_ancestor(path, selected) || is_ancestor(selected, path)
+}
+
+fn is_ancestor(candidate: &str, path: &str) -> bool {
+    path.len() > candidate.len()
+        && path.starts_with(candidate)
+        && path[candidate.len()..].starts_with('/')
+}
+
+/// Opacity multiplier for a path outside the focus.
+fn dim(path: &str, selected: Option<&str>) -> f32 {
+    if in_focus(path, selected) {
+        1.0
+    } else {
+        DIM_ALPHA
+    }
 }
 
 /// Fade-in progress of a visible group; fully opaque when unknown.

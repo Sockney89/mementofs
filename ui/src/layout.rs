@@ -1,18 +1,23 @@
-//! Deterministic layout for the visible aggregate graph.
+//! Deterministic radial layout for the visible aggregate graph.
 //!
-//! The frontier is a tree of expanded path prefixes, so positions are derived
-//! from it directly: depth drives x, a depth-first leaf order drives y, and a
-//! parent is centered on its children. There is no simulation state to persist
-//! and the whole layout is O(visible groups), recomputed on each change.
+//! Children are distributed around their parent: a symmetric ring for small
+//! sets and a sunflower (phyllotaxis) spiral for large ones, which keeps an
+//! equal area per node regardless of how many siblings there are. The order is
+//! derived from the sorted path set, so the layout is stable across runs and
+//! has no simulation state to persist.
 
 use std::collections::BTreeMap;
 
-use eframe::egui::Pos2;
+use eframe::egui::{Pos2, Vec2};
 
-/// Horizontal distance between two path depths.
-pub const X_SPACING: f32 = 260.0;
-/// Vertical slot per leaf.
-pub const Y_SPACING: f32 = 44.0;
+/// Distance between neighbouring nodes in a disc.
+const SPACING: f32 = 64.0;
+/// Minimum distance from a parent to its children.
+const MIN_RADIUS: f32 = 64.0;
+/// Ring layout is used up to this many children, sunflower beyond.
+const RING_MAX: usize = 12;
+/// Golden angle, radians.
+const GOLDEN_ANGLE: f32 = 2.399_963_2;
 
 /// One placed group on the canvas, in graph coordinates.
 #[derive(Debug, Clone, PartialEq)]
@@ -23,7 +28,7 @@ pub struct Placement {
 
 /// Node radius from the subtree size, capped for very large groups.
 pub fn radius(subtree_nodes: u32) -> f32 {
-    (6.0 + 2.5 * (subtree_nodes.max(1) as f32).sqrt()).min(36.0)
+    (5.0 + 1.2 * (subtree_nodes.max(1) as f32).sqrt()).min(22.0)
 }
 
 /// Number of path segments below the root (`/projects/a` -> 2).
@@ -39,60 +44,81 @@ pub fn parent(path: &str) -> Option<&str> {
     (index > 0).then(|| &path[..index])
 }
 
-/// Lay out `nodes` (path -> subtree size) as a tidy tree.
-///
-/// A group hangs under its parent prefix when that parent is visible, else
-/// under a virtual root. Groups are processed in path order so the result is
-/// stable across runs.
+/// Lay out `nodes` (path -> subtree size) around their nearest visible parents.
 pub fn place(nodes: &BTreeMap<String, u32>) -> BTreeMap<String, Placement> {
     let mut children: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for path in nodes.keys() {
-        let parent = parent(path).map(str::to_string).unwrap_or_default();
+        let parent = visible_parent(path, nodes)
+            .map(str::to_string)
+            .unwrap_or_default();
         children.entry(parent).or_default().push(path.clone());
     }
 
     let mut out = BTreeMap::new();
-    let mut next_leaf = 0.0_f32;
-    place_children("", &children, nodes, &mut next_leaf, &mut out);
+    if let Some(roots) = children.get("") {
+        let count = roots.len();
+        for (index, path) in roots.iter().enumerate() {
+            place_subtree(path, child_offset(index, count), &children, nodes, &mut out);
+        }
+    }
     out
 }
 
-/// Place every descendant of `parent`; returns the subtree's center y.
-fn place_children(
-    parent: &str,
+/// Nearest ancestor of `path` that is present in the visible set.
+fn visible_parent<'a>(path: &'a str, nodes: &BTreeMap<String, u32>) -> Option<&'a str> {
+    let mut candidate = parent(path);
+    while let Some(prefix) = candidate {
+        if nodes.contains_key(prefix) {
+            return Some(prefix);
+        }
+        candidate = parent(prefix);
+    }
+    None
+}
+
+fn place_subtree(
+    path: &str,
+    offset: Vec2,
     children: &BTreeMap<String, Vec<String>>,
     nodes: &BTreeMap<String, u32>,
-    next_leaf: &mut f32,
     out: &mut BTreeMap<String, Placement>,
-) -> Option<f32> {
-    let paths = children.get(parent)?;
-    let mut first = None;
-    let mut last = None;
+) {
+    out.insert(
+        path.to_string(),
+        Placement {
+            pos: offset.to_pos2(),
+            radius: radius(nodes.get(path).copied().unwrap_or(1)),
+        },
+    );
 
-    for path in paths {
-        let center = match place_children(path, children, nodes, next_leaf, out) {
-            Some(center) => center,
-            None => {
-                let y = *next_leaf;
-                *next_leaf += Y_SPACING;
-                y
-            }
-        };
-        first.get_or_insert(center);
-        last = Some(center);
-        let x = depth(path).saturating_sub(1) as f32 * X_SPACING;
-        out.insert(
-            path.clone(),
-            Placement {
-                pos: Pos2::new(x, center),
-                radius: radius(nodes.get(path).copied().unwrap_or(1)),
-            },
+    let Some(subtree) = children.get(path) else {
+        return;
+    };
+    let count = subtree.len();
+    for (index, child) in subtree.iter().enumerate() {
+        place_subtree(
+            child,
+            offset + child_offset(index, count),
+            children,
+            nodes,
+            out,
         );
     }
+}
 
-    match (first, last) {
-        (Some(first), Some(last)) => Some((first + last) / 2.0),
-        _ => None,
+/// Offset of child `index` of `count`, starting at the top and going around.
+fn child_offset(index: usize, count: usize) -> Vec2 {
+    let start = -std::f32::consts::FRAC_PI_2;
+    if count <= RING_MAX {
+        // Symmetric ring: radius grows with the circumference needed.
+        let angle = start + index as f32 * std::f32::consts::TAU / count as f32;
+        let radius = (SPACING * count as f32 / std::f32::consts::TAU).max(MIN_RADIUS);
+        Vec2::angled(angle) * radius
+    } else {
+        // Sunflower: equal area per child, stable and organic-looking.
+        let angle = start + index as f32 * GOLDEN_ANGLE;
+        let radius = (SPACING * (index as f32 + 1.0).sqrt()).max(MIN_RADIUS);
+        Vec2::angled(angle) * radius
     }
 }
 
@@ -108,29 +134,72 @@ mod tests {
     }
 
     #[test]
-    fn children_stack_and_parents_center() {
-        let placements = place(&tree(&[("/a", 10), ("/a/x", 4), ("/a/y", 6), ("/b", 2)]));
+    fn few_children_form_a_ring_starting_at_the_top() {
+        let placements = place(&tree(&[("/a", 1), ("/b", 1), ("/c", 1), ("/d", 1)]));
 
-        let a = &placements["/a"];
-        let b = &placements["/b"];
-        assert_eq!(a.pos.y, Y_SPACING / 2.0);
-        assert_eq!(b.pos.y, 2.0 * Y_SPACING);
-        assert_eq!(a.pos.x, 0.0);
-        assert_eq!(placements["/a/x"].pos.x, X_SPACING);
-        assert!(a.radius > b.radius, "bigger subtree draws bigger");
+        let radius = MIN_RADIUS;
+        assert!(placements["/a"].pos.x.abs() < 0.01);
+        assert!((placements["/a"].pos.y + radius).abs() < 0.01);
+        assert!((placements["/b"].pos.x - radius).abs() < 0.01);
+        assert!(placements["/b"].pos.y.abs() < 0.01);
+        assert!((placements["/c"].pos.y - radius).abs() < 0.01);
+        assert!((placements["/d"].pos.x + radius).abs() < 0.01);
     }
 
     #[test]
-    fn breadth_first_paths_are_stable() {
-        let nodes = tree(&[("/z", 1), ("/a", 1), ("/m", 1)]);
-        let placements = place(&nodes);
-        let ordered: Vec<f32> = placements
-            .values()
-            .map(|placement| placement.pos.y)
+    fn many_children_spread_in_a_disc_not_a_column() {
+        let entries: Vec<(String, u32)> = (0..200)
+            .map(|i| (format!("/projects/project-{i}"), 500))
             .collect();
-        assert_eq!(ordered, vec![0.0, Y_SPACING, 2.0 * Y_SPACING]);
-        assert_eq!(placements["/a"].pos.y, 0.0);
-        assert_eq!(placements["/z"].pos.y, 2.0 * Y_SPACING);
+        let nodes: BTreeMap<String, u32> = entries.into_iter().collect();
+        let placements = place(&nodes);
+
+        let ys: Vec<f32> = placements.values().map(|p| p.pos.y).collect();
+        let xs: Vec<f32> = placements.values().map(|p| p.pos.x).collect();
+        let height = ys.iter().cloned().fold(f32::MIN, f32::max)
+            - ys.iter().cloned().fold(f32::MAX, f32::min);
+        let width = xs.iter().cloned().fold(f32::MIN, f32::max)
+            - xs.iter().cloned().fold(f32::MAX, f32::min);
+        // A compact disc, not a 200 * 44 px column.
+        assert!(
+            height < 2000.0 && width < 2000.0,
+            "height {height} width {width}"
+        );
+        assert!(
+            height > 800.0 && width > 800.0,
+            "spread in both axes: height {height} width {width}"
+        );
+    }
+
+    #[test]
+    fn orphans_attach_to_the_nearest_visible_ancestor() {
+        // /a/x is not visible, so /a owns /a/x/y directly.
+        let placements = place(&tree(&[("/a", 2), ("/a/x/y", 1), ("/a/z", 1)]));
+        let a = placements["/a"].pos;
+        for child in ["/a/x/y", "/a/z"] {
+            let distance = placements[child].pos.distance(a);
+            assert!(
+                (distance - MIN_RADIUS).abs() < 0.01,
+                "{child} is {distance} px from /a"
+            );
+        }
+    }
+
+    #[test]
+    fn children_are_placed_around_their_parent() {
+        let placements = place(&tree(&[("/a", 10), ("/a/x", 4), ("/a/y", 6)]));
+        let a = placements["/a"].pos;
+        let midpoint = Pos2::new(
+            (placements["/a/x"].pos.x + placements["/a/y"].pos.x) / 2.0,
+            (placements["/a/x"].pos.y + placements["/a/y"].pos.y) / 2.0,
+        );
+        assert!(midpoint.distance(a) < 0.01);
+    }
+
+    #[test]
+    fn layout_is_deterministic() {
+        let nodes = tree(&[("/a", 3), ("/a/x", 2), ("/b", 1)]);
+        assert_eq!(place(&nodes), place(&nodes));
     }
 
     #[test]

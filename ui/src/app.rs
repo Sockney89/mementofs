@@ -1093,6 +1093,8 @@ impl eframe::App for ViewerApp {
                 self.selected.as_deref(),
             );
             if let Some(path) = action.toggle {
+                // Expanding also focuses the branch, which dims the rest.
+                self.selected = Some(path.clone());
                 self.toggle(path);
             }
             if let Some(path) = action.select {
