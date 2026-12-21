@@ -261,7 +261,7 @@ impl ViewerApp {
             data_dir,
             client,
             cache: GraphCache::new(CACHE_BUDGET),
-            status: "loading root level".to_string(),
+            status: "checking daemon".to_string(),
             fingerprint: None,
             last_poll: Instant::now(),
             daemon,
@@ -292,7 +292,9 @@ impl ViewerApp {
         if let Some(error) = tray_error {
             app.log(format!("tray icon unavailable: {error}"));
         }
-        app.request(GraphQuery::Level { prefix: None });
+        // Prove the daemon is reachable before asking for graph data; the
+        // first Stats reply triggers the root level.
+        app.request(GraphQuery::Stats);
         app
     }
 
@@ -657,6 +659,10 @@ impl ViewerApp {
                         self.invalidate_and_reload();
                     }
                     self.fingerprint = Some(fingerprint);
+                    // The daemon answers: load the root level once.
+                    if !self.root_loaded && !self.pending.contains(&CacheKey::Level(None)) {
+                        self.request(GraphQuery::Level { prefix: None });
+                    }
                 }
                 GraphReply::Failed { query, error } => {
                     if let Some(key) = CacheKey::for_query(&query) {
