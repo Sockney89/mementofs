@@ -193,6 +193,15 @@ pub struct PersistentStore {
     index_generation: u64,
     /// Cancellation flag of the in-flight index build.
     index_cancel: Option<Arc<AtomicBool>>,
+    /// Bounded memo of viewer levels, cleared on every WAL append.
+    graph_memo: HashMap<String, GraphMemo>,
+}
+
+/// One memoized aggregate level for the graph viewer.
+struct GraphMemo {
+    /// Coarse time bucket, so lazy expiry cannot go stale for long.
+    bucket: i64,
+    level: GraphLevel,
 }
 
 impl PersistentStore {
@@ -301,6 +310,7 @@ impl PersistentStore {
                 dirty_nodes: HashSet::new(),
                 index_generation: 0,
                 index_cancel: None,
+                graph_memo: HashMap::new(),
             },
             report,
         ))
@@ -444,6 +454,36 @@ impl PersistentStore {
         self.store.graph_level(prefix, now)
     }
 
+    /// One aggregate level, memoized until the next persisted change.
+    ///
+    /// The root fold streams the whole store (~385 ms at 1M), so repeated
+    /// viewer requests for the same prefix must not repeat it. Entries are
+    /// keyed by prefix and a one-minute time bucket; every WAL append clears
+    /// the memo, so a structural change is visible on the next call.
+    pub fn graph_level_cached(&mut self, prefix: Option<&str>, now: i64) -> GraphLevel {
+        const MAX_LEVELS: usize = 16;
+        let key = prefix.unwrap_or("/").to_string();
+        let bucket = now.div_euclid(60);
+        if let Some(memo) = self.graph_memo.get(&key)
+            && memo.bucket == bucket
+        {
+            return memo.level.clone();
+        }
+
+        let level = self.store.graph_level(prefix, now);
+        if self.graph_memo.len() >= MAX_LEVELS {
+            self.graph_memo.clear();
+        }
+        self.graph_memo.insert(
+            key,
+            GraphMemo {
+                bucket,
+                level: level.clone(),
+            },
+        );
+        level
+    }
+
     /// One page of node summaries; never touches nodes.
     pub fn nodes_page(
         &self,
@@ -490,6 +530,7 @@ impl PersistentStore {
         self.ensure_healthy()?;
         self.pending_touches.clear();
         self.store = MemoryStore::from_state(state);
+        self.graph_memo.clear();
         self.search.rebuild(&self.store, vectors);
         self.index_generation += 1;
         self.index_cancel = None;
@@ -863,6 +904,8 @@ impl PersistentStore {
         match self.wal.append(&frame, sync) {
             Ok(()) => {
                 self.records_since_snapshot += records;
+                // Any persisted change can alter the aggregate graph.
+                self.graph_memo.clear();
                 Ok(())
             }
             Err(error) => {
@@ -967,6 +1010,23 @@ mod tests {
             vec!["demo".to_string(), "test".to_string()],
             TtlTier::Sprint,
         )
+    }
+
+    #[test]
+    fn graph_level_memo_refreshes_after_a_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, _) = PersistentStore::open(StorageConfig::new(dir.path())).unwrap();
+        let now = 1_000_000;
+
+        store.write(input("/projects/demo/a"), now).unwrap();
+        let first = store.graph_level_cached(None, now);
+        assert_eq!(first.groups.len(), 1);
+        // A repeated call is served from the memo and must be identical.
+        assert_eq!(store.graph_level_cached(None, now), first);
+
+        store.write(input("/work/other"), now).unwrap();
+        let after = store.graph_level_cached(None, now);
+        assert_eq!(after.groups.len(), 2, "a write must invalidate the memo");
     }
 
     #[test]

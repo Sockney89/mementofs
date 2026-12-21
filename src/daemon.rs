@@ -375,7 +375,7 @@ fn graph_result(
                 .and_then(Value::as_u64)
                 .map_or(512, |value| value.clamp(1, 2048)) as usize;
 
-            let mut level = store.graph_level(prefix, now);
+            let mut level = store.graph_level_cached(prefix, now);
             let total = level.groups.len();
             let truncated = total.saturating_sub(max_groups);
             if truncated > 0 {
