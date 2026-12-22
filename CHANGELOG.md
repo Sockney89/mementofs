@@ -13,6 +13,33 @@ and the project adheres to [Semantic Versioning](https://semver.org/).
   `openWorldHint`) on all six tools, so hosts can warn before destructive calls
   and directory validators accept the server.
 
+## [1.0.0-rc.1] - 2026-12-22
+
+First 1.0 release candidate: stabilization, not new memory features.
+
+### Added
+
+- `mementofs setup [opencode|claude|cursor|codex] [--write] [--global]` prints
+  client snippets and can write OpenCode/AGENTS configuration (with backups and
+  idempotent markers).
+- `mementofs review`, a single offline maintenance summary (stats, duplicate
+  clusters, never-read notes, integrity, disk).
+- `ROADMAP.md` and `SUPPORT.md` project signals.
+
+### Fixed
+
+- The CLI now runs on a dedicated large-stack thread, fixing a debug-build stack
+  overflow on Windows while clap built the full command tree.
+
+### Stability
+
+- Supported envelope: up to 1M memories. Measured at 1M on the development
+  machine: daemon open ~8 s, search available ~14 s, ~2 GB RSS, overview
+  ~0.1 ms, selective queries in milliseconds. Queries matching most memories can
+  take seconds. 100k is the smooth tier.
+- On-disk formats (WAL/snapshot v2, export v1, encrypted archive v1) are frozen
+  for 1.x; pre-1.0 formats migrate with `export`/`import`.
+
 ## [0.12.0] - 2026-12-18
 
 ### Added
@@ -201,6 +228,7 @@ First tagged release. It includes the work of milestones 1-6.
   directory is not encrypted at rest; encrypted exports are available for
   copies that leave the machine.
 
+[1.0.0-rc.1]: https://github.com/Sockney89/mementofs/releases/tag/v1.0.0-rc.1
 [0.12.0]: https://github.com/Sockney89/mementofs/releases/tag/v0.12.0
 [0.11.0]: https://github.com/Sockney89/mementofs/releases/tag/v0.11.0
 [0.10.0]: https://github.com/Sockney89/mementofs/releases/tag/v0.10.0

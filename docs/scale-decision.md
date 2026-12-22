@@ -117,6 +117,15 @@ Implemented:
   `ERR_INDEX_WARMING` until ready; shutdown cancels the build and a generation guard discards
   stale results.
 
+Measured on a quiet machine after the state-rebuild and lazy-index work:
+
+- lazy open **8-9 s** (target < 10 s) and BM25 warm-up 6.2-9.6 s -> search-ready **14-19 s**
+  (target < 20 s);
+- eager reopen 13.7-18.7 s (from 22.6 s), snapshot 11-18 s, RSS 1.98 GB, tracked 1.00 GB;
+- state rebuild 6.1 s (registry 4.1 s, tags 1.1 s, nodes 0.9 s), BM25 rebuild 6.2 s;
+- the provisional envelope is validated on this machine for 1M. The 100k "smooth" tier and the
+  all-match search limit still stand as documented.
+
 Not done / decision:
 
 - **WAND was not implemented.** The dominant measured case is a single very common term, where
@@ -125,13 +134,6 @@ Not done / decision:
   postings. The experiment stays open and should be attempted only with a benchmark budget.
 - **Tiering remains deferred.** The last complete 1M run was 1.00 GB tracked / 1.98 GB RSS; the
   adversarial shape projects to ~9.7 GB at 1M and is the trigger to revisit.
-- **The 1M re-measurement was run on a quiet machine** after the state-rebuild and lazy-index work:
-  - lazy open **7.95 s** (target < 10 s) and BM25 warm-up 6.17 s -> search-ready **~14.1 s**
-    (target < 20 s);
-  - eager reopen 13.7 s (from 22.6 s), snapshot 11-18 s, RSS 1.98 GB, tracked 1.00 GB;
-  - state rebuild 6.1 s (registry 4.1 s, tags 1.1 s, nodes 0.9 s), BM25 rebuild 6.2 s.
-  - The provisional envelope is validated on this machine for 1M. The 100k "smooth" tier and the
-    all-match search limit still stand as documented.
 
 ## 0.9 outcome (startup: sharded index and bulk rebuild)
 

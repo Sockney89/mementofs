@@ -1,6 +1,6 @@
 [package]
 name = "mementofs"
-version = "0.12.0"
+version = "1.0.0-rc.1"
 edition = "2024"
 rust-version = "1.90"
 description = "Local-only in-memory semantic graph filesystem for AI coding agents, exposed over MCP."

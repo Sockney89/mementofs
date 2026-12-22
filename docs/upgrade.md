@@ -51,3 +51,11 @@ Performed for 0.11 with the released v0.10.0 Windows binary:
    `version + 1` is rejected with `UnsupportedVersion`, never misread.
 
 The general policy stays forward-only: back up or export before upgrading.
+
+For the 1.0.0-rc.1 drill with v0.12.0:
+
+1. v0.12.0 created a memory in a scratch data directory.
+2. rc1 read it, exported it, and imported it into a fresh directory -- one node each time.
+3. v0.12.0 could still read the rc1 data, because the on-disk format version is unchanged.
+4. The frozen-format test covers the opposite case: a future version header is rejected with
+   `UnsupportedVersion`, never misread.
