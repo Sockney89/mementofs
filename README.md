@@ -4,6 +4,10 @@
 
 Local-only memory for AI coding agents: a virtual filesystem of atomic notes, a graph over them, and an MCP server. Written in Rust.
 
+[![CI](https://github.com/Sockney89/mementofs/actions/workflows/ci.yml/badge.svg)](https://github.com/Sockney89/mementofs/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Sockney89/mementofs)](https://github.com/Sockney89/mementofs/releases)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](#license)
+
 MementoFS gives agents shared, cross-project long-term memory without a cloud database. Notes live at POSIX-like virtual paths, discovery uses a compact directory/tag registry, and search returns ranked headers instead of whole repositories. Everything runs on one machine under one user account.
 
 > **Latest release: v0.12.0.** Prebuilt binaries for Windows x86_64, Linux x86_64, macOS ARM and macOS Intel are attached to [GitHub Releases](https://github.com/Sockney89/mementofs/releases). The prebuilt binaries are the default feature set (lexical search); semantic embeddings are compile-time optional (see [Install](#install)). The core loop has been verified end to end in OpenCode across two independent project sessions -- see [`docs/dogfood.md`](docs/dogfood.md).
@@ -106,6 +110,8 @@ mementofs call <tool> [json] [--arg k=v ...] [--pretty]
 mementofs overview | search | read | write | link | forget
 mementofs tools [--json]
 mementofs init
+mementofs setup [opencode|claude|cursor|codex] [--write] [--global]
+mementofs review [--json]
 mementofs completions <shell>
 mementofs service install [--dry-run] | uninstall | restart | status
 mementofs status [--json]
@@ -288,6 +294,8 @@ cargo check --features local-embed     # optional semantic backend
 - [`docs/scale-decision.md`](docs/scale-decision.md) -- 1M-node measurements and next steps
 - [`docs/dogfood.md`](docs/dogfood.md) -- OpenCode dogfood notes
 - [`CHANGELOG.md`](CHANGELOG.md) -- release history
+- [`ROADMAP.md`](ROADMAP.md) -- where the project is going
+- [`SUPPORT.md`](SUPPORT.md) -- where to get help
 - [`BENCHMARKS.md`](BENCHMARKS.md) -- benchmark methodology and results
 
 ## License
