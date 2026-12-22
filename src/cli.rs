@@ -202,6 +202,24 @@ enum Command {
     },
     /// Print OpenCode and AGENTS.md setup snippets.
     Init,
+    /// Configure an agent client to use MementoFS.
+    Setup {
+        /// Client: opencode, claude, cursor or codex.
+        #[arg(default_value = "opencode")]
+        client: String,
+        /// Write configuration files instead of only printing snippets.
+        #[arg(long)]
+        write: bool,
+        /// Use global config locations (opencode only).
+        #[arg(long)]
+        global: bool,
+    },
+    /// One offline maintenance summary: stats, duplicates, unused notes, integrity.
+    Review {
+        /// Machine-readable output.
+        #[arg(long)]
+        json: bool,
+    },
     /// Generate shell completions.
     Completions {
         /// Target shell.
@@ -616,6 +634,12 @@ pub async fn run() -> Result<(), BoxError> {
         }
         Command::Tools { json } => run_tools(json)?,
         Command::Init => run_init(),
+        Command::Setup {
+            client,
+            write,
+            global,
+        } => run_setup(&client, write, global)?,
+        Command::Review { json } => run_review(&data_dir, json)?,
         Command::Completions { shell } => run_completions(shell),
         Command::Service { action } => run_service(&data_dir, action).await?,
         Command::Status { json } => {
@@ -1927,6 +1951,259 @@ fn run_init() {
     println!("{}", include_str!("../examples/AGENTS.md"));
 }
 
+const AGENTS_SNIPPET: &str = include_str!("../examples/AGENTS.md");
+const AGENTS_BEGIN: &str = "<!-- mementofs:begin -->";
+const AGENTS_END: &str = "<!-- mementofs:end -->";
+
+fn run_setup(client: &str, write: bool, global: bool) -> Result<(), BoxError> {
+    if global && client != "opencode" {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--global is only supported for opencode",
+        )
+        .into());
+    }
+    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+
+    match client {
+        "opencode" => {
+            let (config_path, instructions_path) = if global {
+                let base = home.join(".config/opencode");
+                (base.join("opencode.json"), base.join("AGENTS.md"))
+            } else {
+                (PathBuf::from("opencode.json"), PathBuf::from("AGENTS.md"))
+            };
+            let server = json!({ "type": "local", "command": ["mementofs", "mcp"] });
+            print_section(
+                &config_path,
+                &serde_json::to_string_pretty(
+                    &json!({ "mcp": { "servers": { "mementofs": server.clone() } } }),
+                )?,
+            );
+            print_section(&instructions_path, AGENTS_SNIPPET);
+            if write {
+                merge_opencode(&config_path, &server)?;
+                append_instructions(&instructions_path, AGENTS_SNIPPET)?;
+            }
+        }
+        "claude" => {
+            let config_path = PathBuf::from(".mcp.json");
+            let instructions_path = PathBuf::from("CLAUDE.md");
+            print_section(
+                &config_path,
+                &serde_json::to_string_pretty(
+                    &json!({ "mcpServers": { "mementofs": { "command": "mementofs", "args": ["mcp"] } } }),
+                )?,
+            );
+            print_section(&instructions_path, AGENTS_SNIPPET);
+            if write {
+                append_instructions(&instructions_path, AGENTS_SNIPPET)?;
+            }
+        }
+        "cursor" => {
+            let config_path = PathBuf::from(".cursor/mcp.json");
+            let rules_path = PathBuf::from(".cursor/rules/mementofs.mdc");
+            print_section(
+                &config_path,
+                &serde_json::to_string_pretty(
+                    &json!({ "mcpServers": { "mementofs": { "command": "mementofs", "args": ["mcp"] } } }),
+                )?,
+            );
+            let rule = format!(
+                "---\ndescription: MementoFS cross-project memory\nalwaysApply: true\n---\n\n{AGENTS_SNIPPET}"
+            );
+            print_section(&rules_path, &rule);
+            if write {
+                write_cursor_rule(&rules_path, &rule)?;
+            }
+        }
+        "codex" => {
+            let config_path = home.join(".codex/config.toml");
+            let instructions_path = PathBuf::from("AGENTS.md");
+            print_section(
+                &config_path,
+                "[mcp_servers.mementofs]\ncommand = \"mementofs\"\nargs = [\"mcp\"]\n",
+            );
+            print_section(&instructions_path, AGENTS_SNIPPET);
+            if write {
+                append_instructions(&instructions_path, AGENTS_SNIPPET)?;
+            }
+        }
+        other => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("unknown client `{other}` (opencode|claude|cursor|codex)"),
+            )
+            .into());
+        }
+    }
+
+    if write {
+        println!("written; existing files were backed up with a .bak suffix");
+    }
+    Ok(())
+}
+
+fn print_section(path: &Path, content: &str) {
+    println!("# {}\n", path.display());
+    println!("{content}\n");
+}
+
+fn merge_opencode(path: &Path, server: &Value) -> Result<(), BoxError> {
+    let mut root: Value = if path.exists() {
+        let text = std::fs::read_to_string(path)?;
+        if text.contains("//") || text.contains("/*") {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "{} contains comments (JSONC); add the snippet manually or convert it to JSON",
+                    path.display()
+                ),
+            )
+            .into());
+        }
+        if text.trim().is_empty() {
+            json!({})
+        } else {
+            serde_json::from_str(&text)?
+        }
+    } else {
+        json!({})
+    };
+
+    let object = root
+        .as_object_mut()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "config is not a JSON object"))?;
+    let mcp = object.entry("mcp").or_insert_with(|| json!({}));
+    let mcp = mcp
+        .as_object_mut()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "`mcp` is not an object"))?;
+    let servers = mcp.entry("servers").or_insert_with(|| json!({}));
+    let servers = servers.as_object_mut().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidData, "`mcp.servers` is not an object")
+    })?;
+    servers.insert("mementofs".to_string(), server.clone());
+
+    write_with_backup(path, &serde_json::to_string_pretty(&root)?)
+}
+
+fn append_instructions(path: &Path, content: &str) -> Result<(), BoxError> {
+    let existing = if path.exists() {
+        std::fs::read_to_string(path)?
+    } else {
+        String::new()
+    };
+    if existing.contains(AGENTS_BEGIN) {
+        return Ok(());
+    }
+    let mut updated = existing;
+    if !updated.is_empty() && !updated.ends_with('\n') {
+        updated.push('\n');
+    }
+    updated.push_str(&format!("\n{AGENTS_BEGIN}\n{content}\n{AGENTS_END}\n"));
+    write_with_backup(path, &updated)
+}
+
+fn write_cursor_rule(path: &Path, content: &str) -> Result<(), BoxError> {
+    if path.exists() && std::fs::read_to_string(path)?.contains(AGENTS_BEGIN) {
+        return Ok(());
+    }
+    write_with_backup(path, content)
+}
+
+fn write_with_backup(path: &Path, content: &str) -> Result<(), BoxError> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    if path.exists() {
+        let mut backup = path.as_os_str().to_os_string();
+        backup.push(".bak");
+        std::fs::copy(path, PathBuf::from(backup))?;
+    }
+    let mut tmp = path.as_os_str().to_os_string();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    std::fs::write(&tmp, content)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+fn run_review(data_dir: &Path, as_json: bool) -> Result<(), BoxError> {
+    daemon::ensure_data_dir(data_dir)?;
+    let _lock = DataDirLock::acquire(data_dir)?;
+    let recovered = crate::storage::persistent::recover_in_memory(data_dir)?;
+    let now = crate::unix_now();
+
+    let stats = recovered.store.stats(None, now);
+    let duplicates = find_duplicates(&recovered.store, &DuplicateOptions::default(), now);
+    let unused = recovered.store.unused_nodes(None, 30, now);
+    let integrity = recovered.store.integrity_issues();
+    let wal_bytes = recovered.replay.file_len;
+    let snapshot_bytes = std::fs::metadata(data_dir.join("snapshot.bin"))
+        .map(|metadata| metadata.len())
+        .unwrap_or(0);
+
+    let duplicate_pairs = duplicates.pairs.len();
+    let duplicate_clusters = duplicates.clusters.len();
+    let unused_count = unused.len();
+    let integrity_ok = integrity.is_empty();
+
+    let mut suggested = Vec::new();
+    if duplicate_clusters > 0 {
+        suggested.push("mementofs duplicates --clusters");
+    }
+    if unused_count > 0 {
+        suggested.push("mementofs unused --older-than 30");
+    }
+    if !integrity_ok {
+        suggested.push("mementofs doctor --json");
+    }
+    suggested.push("mementofs compact --dry-run");
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "stats": stats,
+                "duplicates": { "pairs": duplicate_pairs, "clusters": duplicates.clusters },
+                "unused": { "older_than_days": 30, "count": unused_count, "nodes": unused },
+                "integrity": { "ok": integrity_ok, "issues": integrity },
+                "disk": { "wal_bytes": wal_bytes, "snapshot_bytes": snapshot_bytes },
+                "suggested_commands": suggested,
+            }))?
+        );
+        return Ok(());
+    }
+
+    println!("MementoFS review");
+    println!(
+        "  nodes: {} (active {}, expired {}, superseded {})",
+        stats.total_nodes, stats.active_nodes, stats.expired_nodes, stats.superseded_nodes
+    );
+    println!(
+        "  tags: {}, edges: {}, pending links: {}",
+        stats.tags, stats.edges, stats.pending_links
+    );
+    println!("  disk: WAL {wal_bytes} B, snapshot {snapshot_bytes} B");
+    println!("  duplicates: {duplicate_pairs} pairs in {duplicate_clusters} clusters");
+    println!("  never read (30d+): {unused_count}");
+    println!(
+        "  integrity: {}",
+        if integrity_ok {
+            "ok".to_string()
+        } else {
+            format!("{} issue(s)", integrity.len())
+        }
+    );
+    println!("\nsuggested next:");
+    for command in suggested {
+        println!("  {command}");
+    }
+    Ok(())
+}
+
 fn run_completions(shell: Shell) {
     let mut command = Cli::command();
     generate(shell, &mut command, "mementofs", &mut io::stdout());
@@ -2089,5 +2366,43 @@ mod tests {
             let target = link.split('#').next().unwrap_or(link);
             assert!(root.join(target).exists(), "broken README link: {link}");
         }
+    }
+
+    #[test]
+    fn setup_merges_config_and_is_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("opencode.json");
+        std::fs::write(&path, r#"{"theme":"demo"}"#).unwrap();
+        let server = json!({ "type": "local", "command": ["mementofs", "mcp"] });
+
+        merge_opencode(&path, &server).unwrap();
+        merge_opencode(&path, &server).unwrap();
+
+        let value: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(value["theme"], "demo");
+        assert_eq!(
+            value["mcp"]["servers"]["mementofs"]["command"][0],
+            "mementofs"
+        );
+        assert!(dir.path().join("opencode.json.bak").exists());
+    }
+
+    #[test]
+    fn setup_refuses_jsonc_with_comments() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("opencode.json");
+        std::fs::write(&path, "{\n  // comment\n}\n").unwrap();
+        let server = json!({ "type": "local", "command": ["mementofs", "mcp"] });
+        assert!(merge_opencode(&path, &server).is_err());
+    }
+
+    #[test]
+    fn setup_appends_instructions_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("AGENTS.md");
+        append_instructions(&path, "hello").unwrap();
+        append_instructions(&path, "hello").unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.matches(AGENTS_BEGIN).count(), 1);
     }
 }
