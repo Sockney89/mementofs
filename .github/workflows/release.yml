@@ -17,9 +17,11 @@ jobs:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             archive: zip
+            run_tests: true
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             archive: tar.gz
+            run_tests: true
           - os: macos-15-intel
             target: aarch64-apple-darwin
             archive: tar.gz
@@ -27,6 +29,7 @@ jobs:
           - os: macos-15-intel
             target: x86_64-apple-darwin
             archive: tar.gz
+            run_tests: true
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
@@ -46,7 +49,7 @@ jobs:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
       - name: Test
-        if: matrix.run_tests != false
+        if: matrix.run_tests
         run: cargo test --release --locked
       - name: Build
         run: cargo build --release --locked --target ${{ matrix.target }}
@@ -117,3 +120,4 @@ jobs:
             --title "${GITHUB_REF_NAME}" \
             --generate-notes \
             ${PRERELEASE}
+
